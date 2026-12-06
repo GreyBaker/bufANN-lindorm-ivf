@@ -169,10 +169,10 @@ class QuerySweepTests(unittest.TestCase):
     def test_prepare_once_then_query_both_devices(self):
         self.invoke()
         self.assertEqual(self.builds, 1)
-        self.assertEqual(self.events, ["prepare"] + ["drop_caches", "query"] * 12)
+        self.assertEqual(self.events, ["prepare"] + ["drop_caches", "query"] * (2 * len(sweep.IRNS)))
         for device, path in (("nvme", self.nvme), ("sata", self.sata)):
             rows = self.rows(path)
-            self.assertEqual(len(rows), 6)
+            self.assertEqual(len(rows), len(sweep.IRNS))
             self.assertEqual([int(r["search_internal_result_num"]) for r in rows], list(sweep.IRNS))
             self.assertTrue(all(float(r["recall_at_10"]) == 0.9 for r in rows))
             self.assertTrue(all(float(r["qps"]) == 2.5 and int(r["threads"]) == 8 for r in rows))
@@ -210,7 +210,7 @@ class QuerySweepTests(unittest.TestCase):
         self.write_prepared(self.sata, marker=True)
         self.invoke()
         self.assertEqual(self.builds, 0)
-        self.assertEqual(len(self.calls), 12)
+        self.assertEqual(len(self.calls), 2 * len(sweep.IRNS))
         self.assertEqual((self.nvme / "tools/lib/libfixture.so").read_bytes(),
                          (self.sata / "tools/lib/libfixture.so").read_bytes())
         self.assertEqual(sweep.validate_runtime(self.nvme), sweep.validate_runtime(self.sata))
@@ -221,7 +221,7 @@ class QuerySweepTests(unittest.TestCase):
         library.write_bytes(b"changed runtime")
         with self.assertRaisesRegex(ValueError, "changed local runtime library"):
             self.invoke()
-        self.assertEqual(len(self.calls), 12)
+        self.assertEqual(len(self.calls), 2 * len(sweep.IRNS))
         self.assertEqual(library.read_bytes(), b"changed runtime")
 
     def test_overlapping_work_directories_are_rejected_before_preparation(self):
@@ -235,10 +235,10 @@ class QuerySweepTests(unittest.TestCase):
         first = (self.nvme / "runs/run-0001/results.csv").read_bytes()
         self.invoke()
         self.assertEqual(self.builds, 1)
-        self.assertEqual(len(self.calls), 24)
+        self.assertEqual(len(self.calls), 4 * len(sweep.IRNS))
         self.assertEqual((self.nvme / "runs/run-0001/results.csv").read_bytes(), first)
-        self.assertEqual(len(self.rows(self.nvme, 2)), 6)
-        self.assertEqual(len(self.rows(self.sata, 2)), 6)
+        self.assertEqual(len(self.rows(self.nvme, 2)), len(sweep.IRNS))
+        self.assertEqual(len(self.rows(self.sata, 2)), len(sweep.IRNS))
 
     def test_wrong_ratio_is_rejected_before_queries(self):
         self.write_prepared(self.nvme, marker=True)

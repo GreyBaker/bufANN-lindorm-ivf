@@ -1,9 +1,16 @@
 # Small SPFresh NVMe/SATA comparison
 
 This sweep fixes **target ratio 0.10**, eight query threads, **one repeat**,
-`MaxCheck=16324`, and IRN **8, 16, 32, 64, 128, 256**. The recorded
-`eval-data/c6525-25g-spfresh_posting_count/r0.10` sweep achieved approximately
-0.668–0.987 Recall@10, including 0.923 at IRN 64 and 0.965 at IRN 128.
+`MaxCheck=16324`, and the same 20 IRNs on both drives:
+**32, 40, 48, 50, 52, 54, 56, 64, 72, 80, 88, 92, 94, 96, 98, 100, 104, 112, 120, 128**.
+
+The initial cold-cache NVMe run at 10,888,002 postings measured Recall@10
+**0.84958 at IRN 32**, **0.92065 at 64**, and **0.96408 at 128**.
+The new grid targets roughly 0.85–0.96 recall, with two-unit spacing near the
+estimated 0.90 crossing (IRN 50–56) and 0.95 crossing (IRN 92–100).
+The endpoints deliberately bracket that region rather than enforce a strict
+recall cutoff. These crossings are estimates; the sweep measures actual recall
+and QPS at every setting.
 
 From the repository root on a Linux host with both drives mounted:
 
@@ -37,7 +44,7 @@ Do not rely on a short-lived sudo authentication timestamp surviving a long buil
    and library bundle to SATA. Copies are sequential, not parallel, and are real
    files rather than links to NVMe/shared caches. Copied index INIs are relocated
    to SATA.
-6. Run six fresh query processes on NVMe, then six on SATA. Each uses that
+6. Run 20 fresh query processes on NVMe, then 20 on SATA. Each uses that
    device's executable, bundled libraries, base/query files, GT, head index and
    RocksDB directory, with that work directory as its working directory.
    `LD_LIBRARY_PATH` points only to its own `tools/lib`; inherited `LD_PRELOAD`

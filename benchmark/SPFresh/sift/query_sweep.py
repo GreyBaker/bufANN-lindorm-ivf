@@ -20,7 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from utils import tie_aware_recall
 
 TARGET_RATIO = 0.10
-IRNS = (8, 16, 32, 64, 128, 256)
+# Dense near the estimated 0.90/0.95 recall crossings; shared by both drives.
+IRNS = (32, 40, 48, 50, 52, 54, 56, 64, 72, 80,
+        88, 92, 94, 96, 98, 100, 104, 112, 120, 128)
 THREADS, MAX_CHECK = 8, 16324
 BASE_COUNT, QUERY_COUNT, DIM, K = 90_000_000, 10_000, 128, 10
 REPO = Path(__file__).resolve().parents[3]
