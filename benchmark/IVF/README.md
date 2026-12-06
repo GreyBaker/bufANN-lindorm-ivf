@@ -399,6 +399,10 @@ costs `query_rows * nlist` distances; retain connectivity and missed targets too
 
 ### Repeated query sweeps
 
+For the fixed SIFT100M **NVMe-versus-SATA** comparison (500K lists, a focused
+20-point nprobe grid, real per-drive runtime copies, and explicit OS-cache
+eviction before every query process), see [drive_sweep.md](drive_sweep.md).
+
 ```bash
 DATASET=sift1m bash benchmark/IVF/sift/query_sweep.sh \
   --tag repeated-01 --nprobes 8,16,32 --rerank-factors 2,4,8 --threads 1,4 \
