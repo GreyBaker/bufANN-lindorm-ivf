@@ -36,7 +36,8 @@ struct Args {
         check(argc % 2 == 1, "Expected --key value pairs");
         const std::set<std::string> allowed{"--mode","--index","--source","--query","--end-query",
             "--schedule","--barriers","--base-count","--effort","--output","--query-threads",
-            "--mutation-threads","--budget-gb","--buffer-frames"};
+            "--mutation-threads","--insert-threads","--delete-threads",
+            "--append-threads","--reassign-threads","--budget-gb","--buffer-frames"};
         for (int i = 1; i < argc; i += 2)
             check(allowed.count(argv[i]) &&
                   values.emplace(argv[i], argv[i + 1]).second, "Duplicate/invalid argument");
@@ -227,9 +228,19 @@ void run(Engine& engine, const Args& args) {
     Matrix queries(args.need("query"));
     const auto source = shape(args.need("source"));
     check(queries.s.dim == source.dim && queries.s.dim == engine.dim(), "Engine/query/source dimension mismatch");
-    size_t query_threads = args.number("query-threads", 2), mutation_threads = args.number("mutation-threads", 2);
-    check(query_threads > 0 && query_threads <= 128 && mutation_threads >= 2 &&
-          mutation_threads <= 128 && mutation_threads % 2 == 0, "Invalid worker allocation");
+    size_t query_threads = args.number("query-threads", 2);
+    auto legacy_threads = args.number("mutation-threads", 2);
+    bool explicit_updates = !args.get("insert-threads").empty() || !args.get("delete-threads").empty();
+    check(explicit_updates ? (!args.get("insert-threads").empty() &&
+                              !args.get("delete-threads").empty() && args.get("mutation-threads").empty())
+                           : (legacy_threads >= 2 && legacy_threads <= 128 && legacy_threads % 2 == 0),
+          "Specify both insert/delete counts, or an even legacy mutation count");
+    size_t insert_threads = args.number("insert-threads", legacy_threads / 2);
+    size_t delete_threads = args.number("delete-threads", legacy_threads / 2);
+    check(query_threads > 0 && query_threads <= 128 && insert_threads > 0 &&
+          insert_threads <= 128 && delete_threads > 0 && delete_threads <= 128 &&
+          insert_threads + delete_threads <= 128, "Invalid worker allocation");
+    size_t mutation_threads = insert_threads + delete_threads;
     auto base_value = args.number("base-count", 100000000);
     check(base_value > 0 && base_value < source.rows, "Invalid base population");
     uint32_t base = uint32_t(base_value);
@@ -327,7 +338,8 @@ void run(Engine& engine, const Args& args) {
                 } catch (...) { fail(); }
             };
             try {
-                for (size_t w = 0; w < mutation_threads; ++w) workers.emplace_back(mutate, w < mutation_threads / 2);
+                for (size_t w = 0; w < insert_threads; ++w) workers.emplace_back(mutate, true);
+                for (size_t w = 0; w < delete_threads; ++w) workers.emplace_back(mutate, false);
                 for (size_t w = 0; w < query_threads; ++w) workers.emplace_back(search, w);
             } catch (...) { stop = true; gate.release(); for (auto& t : workers) t.join(); throw; }
             auto begin = Clock::now(); gate.release();
@@ -343,6 +355,8 @@ void run(Engine& engine, const Args& args) {
             uint64_t count = 0; for (auto& worker : stats) count += worker.count;
             check(count % queries.s.rows == 0, "Incomplete admitted query batch");
             events << "{\"kind\":\"mixed\",\"epoch\":" << epoch
+                   << ",\"query_threads\":" << query_threads
+                   << ",\"insert_threads\":" << insert_threads << ",\"delete_threads\":" << delete_threads
                    << ",\"insert_count\":" << inserts.size() << ",\"delete_count\":" << deletes.size()
                    << ",\"live_count\":" << base << ",\"query_count\":" << count
                    << ",\"query_admission_s\":" << foreground << ",\"query_wall_s\":" << wall

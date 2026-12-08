@@ -119,7 +119,8 @@ class OrchestrationTests(unittest.TestCase):
                                   "missed": [.99]})
 
     def test_selected_config_has_one_update_trajectory(self):
-        config = {"profile": {"selection": {"targets": [.9, .95], "validation_repeats": 1}}}
+        config = {"profile": {"selection": {"targets": [.9, .95], "validation_repeats": 1}},
+                  "tune_spfresh": True}
         def trial(root, config, shared, build, effort, phase, *args, **kwargs):
             return {"effort": effort, "rows": [{"recall_at_10": .96, "query_qps": 1}]}
         with tempfile.TemporaryDirectory() as temporary:
@@ -128,14 +129,16 @@ class OrchestrationTests(unittest.TestCase):
             phases = [call.args[5] for call in run.call_args_list]
             self.assertEqual(phases, ["tuning", "validation", "updates"])
 
-    def test_trial_defaults_to_two_query_and_two_mutation_workers(self):
+    def test_default_ivf_updates_match_spfresh_including_background(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             profile = driver.read_json(driver.PRESET)
             self.assertEqual(profile["resources"]["query_threads"], 2)
-            self.assertEqual(profile["resources"]["mutation_threads"], 2)
-            # Previously prepared roots without these keys use the same defaults.
-            del profile["resources"]["query_threads"], profile["resources"]["mutation_threads"]
+            self.assertNotIn("mutation_threads", profile["resources"])
+            # Previously prepared roots' shared foreground count is no longer
+            # the matching policy: SPFresh's two background workers count too.
+            del profile["resources"]["query_threads"]
+            profile["resources"]["mutation_threads"] = 2
             config = {"profile": profile, "tools": {"ivf_spacev": "unused"}}
             shared = {name: {"path": str(root)} for name in ("inputs", "queries", "trace")}
             (root / "schedule.tsv").write_text('"insert" "delete"\n' * profile["workload"]["epochs"])
@@ -145,11 +148,14 @@ class OrchestrationTests(unittest.TestCase):
                                                    "nlist": 300000}, 64, "updates")
             command = process.call_args.args[0]
             self.assertEqual(command[command.index("--query-threads") + 1], 2)
-            self.assertEqual(command[command.index("--mutation-threads") + 1], 2)
+            self.assertEqual(command[command.index("--insert-threads") + 1], 3)
+            self.assertEqual(command[command.index("--delete-threads") + 1], 1)
+            self.assertNotIn("--mutation-threads", command)
             self.assertEqual(command[command.index("--mode") + 1], "replay")
 
     def test_added_grid_effort_recomputes_selection(self):
-        config = {"profile": {"selection": {"targets": [.9, .95], "validation_repeats": 1}}}
+        config = {"profile": {"selection": {"targets": [.9, .95], "validation_repeats": 1}},
+                  "tune_spfresh": True}
         def trial(root, config, shared, build, effort, phase, *args, **kwargs):
             return {"effort": effort, "rows": [{"recall_at_10": .96, "query_qps": effort}]}
         with tempfile.TemporaryDirectory() as temporary:
@@ -161,38 +167,107 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(report["selected"][0]["effort"], 96)
             self.assertFalse((root / "tasks/spfresh-complete").exists())
 
-    def test_spfresh_search_override_is_runtime_only_and_accepts_two_or_eight(self):
-        for workers in (None, 2, 8):
-            with self.subTest(workers=workers), tempfile.TemporaryDirectory() as temporary:
+    def test_table3_selection_does_not_overwrite_default_selection(self):
+        config = {"profile": {"selection": {"targets": [.9, .95], "validation_repeats": 1}},
+                  "tune_spfresh": True}
+        def trial(root, config, shared, build, effort, phase, *args, **kwargs):
+            workers = driver.query_workers(config)
+            qps = effort if workers == 8 else -effort
+            return {"effort": effort, "rows": [{"recall_at_10": .96, "query_qps": qps}]}
+        for engine in ("spfresh", "ivf"):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                build = {"engine": engine, "nlist": 400000}
+                override = dict(config, table3_workers=True)
+                with mock.patch.object(driver, "trial", side_effect=trial):
+                    driver.run_engine(root, config, {}, build, [32, 64], False)
+                    driver.run_engine(root, override, {}, build, [32, 64], False)
+                for settings, effort in ((config, 32), (override, 64)):
+                    group = driver.trial_group(settings, build)
+                    self.assertEqual(driver.read_json(root / f"tasks/{group}/selection.json")
+                                     ["selected"][0]["effort"], effort)
+
+    def test_table3_budgets_include_background_and_leave_frozen_config_unchanged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = {"profile": driver.read_json(driver.PRESET)}
+            driver.write_json(root / "experiment.json", config)
+            with mock.patch.object(driver, "run_all") as run, \
+                    mock.patch.object(driver, "export_results"), \
+                    mock.patch.object(sys, "stdout", io.StringIO()):
+                self.assertEqual(driver.main(["run", "--root", str(root), "--epochs", "50",
+                                              "--table3-workers"]), 0)
+            effective = run.call_args.args[1]
+            self.assertEqual(driver.query_workers(config), 2)
+            self.assertEqual(driver.query_workers(effective), 8)
+            for engine in ("spfresh", "ivf"):
+                self.assertEqual(sum(driver.update_workers(effective, engine).values()), 7)
+                self.assertEqual(sum(driver.update_workers(config, engine).values()), 4)
+            self.assertEqual(driver.update_workers(effective, "spfresh"), {
+                "insert_threads": 3, "delete_threads": 1, "append_threads": 1, "reassign_threads": 2})
+            self.assertEqual(driver.update_workers(effective, "ivf"), {
+                "insert_threads": 6, "delete_threads": 1, "append_threads": 0, "reassign_threads": 0})
+            self.assertEqual(driver.read_json(root / "experiment.json"), config)
+
+    def test_spfresh_defaults_to_fixed_irns_without_any_tuning_in_both_worker_modes(self):
+        for table3 in (False, True):
+            with self.subTest(table3=table3), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                config = {"profile": driver.read_json(driver.PRESET), "table3_workers": table3}
+                before = copy.deepcopy(config)
+                build = {"engine": "spfresh"}
+                report = root / "tasks" / driver.trial_group(config, build) / "selection.json"
+                report.parent.mkdir(parents=True)
+                # A prior selection or grid must not override the fixed start.
+                report.write_text('{"selected":[{"effort":192}],"missed":[]}\n')
+                with mock.patch.object(driver, "trial", return_value={}) as run, \
+                        mock.patch.object(driver, "select_points") as select:
+                    driver.run_engine(root, config, {}, build, [48, 64, 96, 192], True)
+                select.assert_not_called()
+                self.assertEqual([(call.args[4], call.args[5]) for call in run.call_args_list],
+                                 [(32, "validation"), (128, "validation"),
+                                  (32, "updates"), (128, "updates")])
+                self.assertEqual(driver.read_json(report), {
+                    "selected": [{"effort": 32}, {"effort": 128}], "source": "fixed-initial"})
+                self.assertEqual(config, before)
+
+    def test_spfresh_tuning_flag_is_runtime_only_and_off_by_default(self):
+        for tune in (False, True):
+            with self.subTest(tune=tune), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 config = {"profile": driver.read_json(driver.PRESET)}
                 driver.write_json(root / "experiment.json", config)
-                command = ["run", "--root", str(root), "--epochs", "50"]
-                if workers is not None:
-                    command.extend(("--spfresh-search-workers", str(workers)))
+                command = ["run", "--root", str(root)]
+                if tune:
+                    command.append("--tune-spfresh")
                 with mock.patch.object(driver, "run_all") as run, \
                         mock.patch.object(driver, "export_results"), \
                         mock.patch.object(sys, "stdout", io.StringIO()):
                     self.assertEqual(driver.main(command), 0)
-                effective = run.call_args.args[1]
-                self.assertEqual(driver.query_workers(effective, "spfresh"), workers or 2)
-                self.assertEqual(driver.query_workers(effective, "ivf"), 2)
+                self.assertEqual(run.call_args.args[1].get("tune_spfresh", False), tune)
                 self.assertEqual(driver.read_json(root / "experiment.json"), config)
-        for invalid in ("0", "3", "9"):
-            with self.subTest(invalid=invalid), mock.patch.object(sys, "stderr", io.StringIO()):
-                with self.assertRaises(SystemExit) as error:
-                    driver.main(["run", "--root", "unused", "--spfresh-search-workers", invalid])
-                self.assertEqual(error.exception.code, 2)
 
-    def test_eight_search_trials_are_separate_and_resumable_without_changing_ivf(self):
+    def test_ivf_still_tunes_without_spfresh_tuning_flag(self):
+        config = {"profile": driver.read_json(driver.PRESET)}
+        def trial(root, config, shared, build, effort, phase, *args, **kwargs):
+            return {"effort": effort, "rows": [{"recall_at_10": .96, "query_qps": effort}]}
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch.object(driver, "trial", side_effect=trial) as run:
+                driver.run_engine(Path(temporary), config, {},
+                                  {"engine": "ivf", "nlist": 400000}, [64, 96], False)
+            self.assertEqual([(call.args[4], call.args[5]) for call in run.call_args_list],
+                             [(64, "tuning"), (96, "tuning"),
+                              (96, "validation"), (96, "updates")])
+
+    def test_table3_trials_use_explicit_pools_separate_tasks_and_metadata(self):
         for engine in ("spfresh", "ivf"):
             for phase in ("tuning", "validation", "updates"):
                 with self.subTest(engine=engine, phase=phase), tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary)
-                    config = {"profile": driver.read_json(driver.PRESET),
-                              "tools": {engine + "_spacev": "unused"}}
-                    override = dict(config, spfresh_search_workers=8)
-                    before = copy.deepcopy(config)
+                    baseline_config = {"profile": driver.read_json(driver.PRESET),
+                                       "tools": {engine + "_spacev": "unused"}}
+                    config = dict(baseline_config, table3_workers=True)
+                    before = copy.deepcopy(baseline_config)
                     shared = {name: {"path": str(root)} for name in ("inputs", "queries", "trace")}
                     (root / "schedule.tsv").write_text('"insert" "delete"\n' * 50)
                     build = {"engine": engine, "index": "initial-index", "nlist": 400000}
@@ -201,41 +276,57 @@ class OrchestrationTests(unittest.TestCase):
                     with mock.patch.object(driver, "copy_spfresh", side_effect=lambda source, dest: dest), \
                             mock.patch.object(driver, "run_process") as process, \
                             mock.patch.object(driver, "collect_native", side_effect=collect):
-                        baseline = driver.trial(root, config, shared, build, 64, phase)
-                        optional = driver.trial(root, override, shared, build, 64, phase)
-                        self.assertEqual(driver.trial(root, override, shared, build, 64, phase), optional)
-                        self.assertEqual(driver.trial(root, config, shared, build, 64, phase), baseline)
-                    self.assertEqual(process.call_count, 2 if engine == "spfresh" else 1)
-                    for call in process.call_args_list:
-                        command = call.args[0]
-                        self.assertEqual(command[command.index("--mutation-threads") + 1], 2)
-                    command = process.call_args.args[0]
-                    workers = 8 if engine == "spfresh" else 2
-                    self.assertEqual(command[command.index("--query-threads") + 1], workers)
-                    self.assertEqual(optional["rows"][0]["query_threads"], workers)
+                        baseline = driver.trial(root, baseline_config, shared, build, 64, phase)
+                        result = driver.trial(root, config, shared, build, 64, phase)
+                        self.assertEqual(driver.trial(root, config, shared, build, 64, phase), result)
+                        self.assertEqual(driver.trial(root, baseline_config, shared, build, 64, phase), baseline)
+                    self.assertEqual(process.call_count, 2)
+                    self.assertEqual(baseline_config, before)
                     self.assertEqual(baseline["rows"][0]["query_threads"], 2)
-                    group = "spfresh-8search" if engine == "spfresh" else "ivf-400000"
-                    self.assertEqual(optional["rows"][0]["configuration_id"], f"{group}-64")
-                    suffix = "-50epochs" if phase == "updates" else ""
+                    self.assertEqual(baseline["rows"][0]["update_threads"], 4)
+                    command = process.call_args.args[0]
+                    pools = driver.update_workers(config, engine)
+                    self.assertEqual(command[command.index("--query-threads") + 1], 8)
+                    for name in ("insert_threads", "delete_threads"):
+                        flag = "--" + name.replace("_", "-")
+                        self.assertEqual(command[command.index(flag) + 1], pools[name])
+                    if engine == "spfresh":
+                        self.assertEqual(command[command.index("--append-threads") + 1], 1)
+                        self.assertEqual(command[command.index("--reassign-threads") + 1], 2)
+                    else:
+                        self.assertNotIn("--append-threads", command)
+                        self.assertNotIn("--reassign-threads", command)
+                    row = result["rows"][0]
+                    self.assertEqual(row["update_threads"], 7)
+                    self.assertEqual(row["mutation_threads"], 4 if engine == "spfresh" else 7)
+                    self.assertEqual(row["worker_profile"], "table3")
+                    for name, count in pools.items():
+                        self.assertEqual(row[name], count)
+                    group = ("spfresh-8search-a1-r2" if engine == "spfresh" else "ivf-400000-8search")
+                    suffix = ("-50epochs-i3-d1" if engine == "spfresh" else
+                              "-50epochs-i6-d1") if phase == "updates" else ""
                     self.assertTrue((root / f"tasks/{group}-64-{phase}-0{suffix}/done.json").exists())
-                    self.assertEqual(config, before)
 
-    def test_eight_search_selection_does_not_overwrite_default_selection(self):
-        config = {"profile": {"selection": {"targets": [.9, .95], "validation_repeats": 1}}}
-        def trial(root, config, shared, build, effort, phase, *args, **kwargs):
-            workers = driver.query_workers(config, "spfresh")
-            qps = effort if workers == 8 else -effort
-            return {"effort": effort, "rows": [{"recall_at_10": .96, "query_qps": qps}]}
+    def test_default_ivf_reuses_static_but_not_old_two_worker_updates(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            with mock.patch.object(driver, "trial", side_effect=trial):
-                driver.run_engine(root, config, {}, {"engine": "spfresh"}, [32, 64], False)
-                driver.run_engine(root, dict(config, spfresh_search_workers=8), {},
-                                  {"engine": "spfresh"}, [32, 64], False)
-            self.assertEqual(driver.read_json(root / "tasks/spfresh/selection.json")
-                             ["selected"][0]["effort"], 32)
-            self.assertEqual(driver.read_json(root / "tasks/spfresh-8search/selection.json")
-                             ["selected"][0]["effort"], 64)
+            config = {"profile": driver.read_json(driver.PRESET), "tools": {"ivf_spacev": "unused"}}
+            shared = {name: {"path": str(root)} for name in ("inputs", "queries", "trace")}
+            (root / "schedule.tsv").write_text('"insert" "delete"\n' * 50)
+            tuning = {"effort": 64, "rows": [{"phase": "tuning"}]}
+            old_update = {"effort": 64, "rows": [{"mutation_threads": 2}]}
+            driver.task(root, "ivf-400000-64-tuning-0", lambda _: tuning)
+            driver.task(root, "ivf-400000-64-updates-0-50epochs", lambda _: old_update)
+            build = {"engine": "ivf", "index": "initial-index", "nlist": 400000}
+            with mock.patch.object(driver, "run_process") as process, \
+                    mock.patch.object(driver, "collect_native", side_effect=lambda *args: [args[-1]]):
+                self.assertEqual(driver.trial(root, config, shared, build, 64, "tuning"), tuning)
+                update = driver.trial(root, config, shared, build, 64, "updates")
+            process.assert_called_once()
+            self.assertEqual(update["rows"][0]["update_threads"], 4)
+            self.assertEqual(driver.read_json(root / "tasks/ivf-400000-64-updates-0-50epochs/done.json"),
+                             old_update)
+            self.assertTrue((root / "tasks/ivf-400000-64-updates-0-50epochs-i3-d1/done.json").exists())
 
     def test_shared_inputs_and_gt_reused_but_longer_trace_is_fresh(self):
         for depth in (10, 20):
@@ -417,7 +508,7 @@ class OrchestrationTests(unittest.TestCase):
             (root / "schedule.tsv").write_text(original)
             legacy = {"effort": 64, "rows": [{"trajectory_epochs": 100, "epoch": 100}]}
             tuning = {"effort": 64, "rows": [{"phase": "tuning", "epoch": 0}]}
-            driver.task(root, "ivf-400000-64-updates-0", lambda _: legacy)
+            driver.task(root, "ivf-400000-64-updates-0-i3-d1", lambda _: legacy)
             driver.task(root, "ivf-400000-64-tuning-0", lambda _: tuning)
             build = {"engine": "ivf", "index": "unchanged-index", "nlist": 400000}
             def run(command, *args, **kwargs):
@@ -437,7 +528,7 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(result["rows"][0]["trajectory_epochs"], 50)
             self.assertEqual(result["rows"][0]["label"], "spacev100m-50-epochs")
             self.assertEqual((root / "schedule.tsv").read_text(), original)
-            self.assertTrue((root / "tasks/ivf-400000-64-updates-0-50epochs/done.json").exists())
+            self.assertTrue((root / "tasks/ivf-400000-64-updates-0-50epochs-i3-d1/done.json").exists())
 
     def test_shortened_run_reuses_original_preparation_and_caches_end_threshold(self):
         with tempfile.TemporaryDirectory() as temporary:

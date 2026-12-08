@@ -6,6 +6,7 @@ then prepares the full experiment directly; no pilot or test stage is required.
 Compilation and installation remain operator actions. Run inside the operator's
 resource scope. Successful tasks are reused; failed native attempts are retained
 and retries start from the initial index. See --help for the two commands.
+SPFresh starts at fixed IRNs 32 and 128; run --tune-spfresh opts into grid tuning.
 
 Downloads use https://bigger-ann.s3.amazonaws.com/spacev-1b/ and resume .partial
 files with curl. Existing final files are reused without hashing/redownloading.
@@ -554,27 +555,47 @@ def collect_native(native, mode, static_cohort, shared, config, metadata):
     return records
 
 
-def query_workers(config, engine):
-    if engine == "spfresh" and config.get("spfresh_search_workers") is not None:
-        return config["spfresh_search_workers"]
+def query_workers(config):
+    if config.get("table3_workers"):
+        return 8
     return config["profile"].get("resources", {}).get("query_threads", 2)
 
 
+def update_workers(config, engine):
+    # Equal budgets include SPFresh's append/reassignment pools. Table 3
+    # specifies aggregate counts, not this adapter's foreground/background split.
+    counts = (3, 1, 1, 2) if config.get("table3_workers") else (1, 1, 1, 1)
+    if engine != "spfresh":
+        # Keep one deletion worker and give the rest of the matched budget
+        # to IVF's synchronous insertion path (it has no separate update pools).
+        counts = (sum(counts) - 1, 1, 0, 0)
+    return dict(zip(("insert_threads", "delete_threads", "append_threads", "reassign_threads"), counts))
+
+
 def trial_group(config, build):
-    if build["engine"] != "spfresh":
-        return f"ivf-{build['nlist']}"
-    workers = query_workers(config, "spfresh")
-    # Keep default task identities compatible; never reuse two-worker
-    # measurements or selections for the optional concurrency experiment.
-    return "spfresh" if workers == 2 else f"spfresh-{workers}search"
+    engine = build["engine"]
+    group = "spfresh" if engine == "spfresh" else f"ivf-{build['nlist']}"
+    workers = query_workers(config)
+    if workers != 2:
+        group += f"-{workers}search"
+    pools = update_workers(config, engine)
+    if engine == "spfresh" and (pools["append_threads"], pools["reassign_threads"]) != (1, 1):
+        group += f"-a{pools['append_threads']}-r{pools['reassign_threads']}"
+    return group
 
 
 def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
     engine = build["engine"]
     group = trial_group(config, build)
-    workers = query_workers(config, engine)
+    workers = query_workers(config)
     mode = "replay" if phase == "updates" else "static"
     cohort = "tuning" if phase == "tuning" else "replay"
+    pools = update_workers(config, engine)
+    foreground = pools["insert_threads"] + pools["delete_threads"]
+    # Foreground allocation cannot affect static trials. Reuse their tuning,
+    # but never reuse legacy 1+1 trajectories under the new matched budgets.
+    worker_suffix = (f"-i{pools['insert_threads']}-d{pools['delete_threads']}"
+                     if mode == "replay" and foreground != 2 else "")
     def operation(attempt):
         index = build["index"]
         if engine == "spfresh":
@@ -597,28 +618,32 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
                    "--schedule", schedule,
                    "--barriers", ",".join(map(str, profile["workload"]["barriers"])),
                    "--base-count", 100000000, "--effort", effort, "--output", native,
-                    "--query-threads", workers,
-                   "--mutation-threads", profile["resources"].get("mutation_threads", 2), "--budget-gb", 90,
-                   "--buffer-frames", 262144]
+                   "--query-threads", workers,
+                   "--insert-threads", pools["insert_threads"], "--delete-threads", pools["delete_threads"],
+                   "--budget-gb", 90, "--buffer-frames", 262144]
+        if engine == "spfresh":
+            command.extend(("--append-threads", pools["append_threads"],
+                            "--reassign-threads", pools["reassign_threads"]))
         run_process(command, attempt, config, ready=True)
         rows = collect_native(native, mode, cohort, shared, config, {
             "engine": engine, "nlist": build.get("nlist"), "effort": effort,
             "actual_postings": build.get("actual_postings"),
             "target_head_ratio": build.get("target_head_ratio"),
             "query_threads": workers,
-            "mutation_threads": profile["resources"].get("mutation_threads", 2),
+            **pools, "mutation_threads": foreground, "update_threads": sum(pools.values()),
+            "worker_profile": "table3" if config.get("table3_workers") else "matched-default",
             "trajectory_epochs": profile["workload"]["epochs"] if mode == "replay" else 0,
-            "phase": phase, "repeat": repeat, "configuration_id": f"{group}-{effort}",
+            "phase": phase, "repeat": repeat, "configuration_id": f"{group}-{effort}{worker_suffix}",
             "artifacts": str(native)})
         write_json(attempt / "metrics.json", rows)
         work = [attempt / "work-index"] if engine == "spfresh" else [
             p for p in (attempt / "private.heap", attempt / "private.heap.pq.bin") if p.exists()]
         return {"rows": rows, "effort": effort, "_work": list(map(str, work))}
     epochs = config["profile"]["workload"]["epochs"]
-    # Preserve legacy 100-epoch task IDs, but never reuse those trajectories as
-    # shortened ones. Initial-index tuning/validation remains reusable.
+    # Preserve legacy IDs when horizon and allocation are unchanged. Never
+    # reuse full trajectories as shortened ones, or mismatched worker counts.
     suffix = f"-{epochs}epochs" if mode == "replay" and epochs != 100 else ""
-    result = task(root, f"{group}-{effort}-{phase}-{repeat}{suffix}", operation, cleanup)
+    result = task(root, f"{group}-{effort}-{phase}-{repeat}{suffix}{worker_suffix}", operation, cleanup)
     export_results(root)
     return result
 
@@ -637,13 +662,18 @@ def select_points(points, targets):
 
 def run_engine(root, config, shared, build, grid, cleanup):
     group = trial_group(config, build)
-    points = [trial(root, config, shared, build, e, "tuning", cleanup=cleanup) for e in grid]
-    selection = select_points(points, config["profile"]["selection"]["targets"])
+    if build["engine"] == "spfresh" and not config.get("tune_spfresh"):
+        # Prior tuning supplies starting settings, not a claim that the new
+        # worker configuration has already met either recall target.
+        selection = {"selected": [{"effort": e} for e in (32, 128)], "source": "fixed-initial"}
+    else:
+        points = [trial(root, config, shared, build, e, "tuning", cleanup=cleanup) for e in grid]
+        selection = select_points(points, config["profile"]["selection"]["targets"])
+        if selection["missed"]:
+            print(f"{group}: missed recall targets {selection['missed']}", file=sys.stderr, flush=True)
     report = Path(root) / "tasks" / group / "selection.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(json.dumps(selection, separators=(",", ":")) + "\n")
-    if selection["missed"]:
-        print(f"{group}: missed recall targets {selection['missed']}", file=sys.stderr, flush=True)
     selected = selection["selected"]
     for repeat in range(1, config["profile"]["selection"]["validation_repeats"] + 1):
         for item in (selected if repeat % 2 else list(reversed(selected))):
@@ -710,8 +740,10 @@ def main(argv=None):
                      help="taskset CPU list for SPFresh/IVF construction; nproc runs in this allocation")
     run.add_argument("--epochs", type=int,
                      help="shorten to a prefix of the prepared horizon; reuse builds and tuning")
-    run.add_argument("--spfresh-search-workers", type=int, choices=(2, 8),
-                     help="override SPFresh search workers only; 8 uses separate trials and selection")
+    run.add_argument("--table3-workers", action="store_true",
+                     help="Table 3 aggregate allocation: 8 search and 7 total update workers per engine")
+    run.add_argument("--tune-spfresh", action="store_true",
+                     help="enable SPFresh IRN grid tuning; otherwise use fixed IRNs 32 and 128")
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
@@ -723,8 +755,10 @@ def main(argv=None):
                 config["build_cpus"] = args.build_cpus
             if args.epochs is not None:
                 config["run_epochs"] = args.epochs
-            if args.spfresh_search_workers is not None:
-                config["spfresh_search_workers"] = args.spfresh_search_workers
+            if args.table3_workers:
+                config["table3_workers"] = True
+            if args.tune_spfresh:
+                config["tune_spfresh"] = True
             try:
                 run_all(args.root.resolve(), config, args.cleanup_work_indexes)
             finally:

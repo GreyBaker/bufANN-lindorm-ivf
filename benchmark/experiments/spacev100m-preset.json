@@ -15,7 +15,6 @@
   },
   "resources": {
     "query_threads": 2,
-    "mutation_threads": 2,
     "ready_timeout_s": 7200,
     "build_timeout_s": 172800
   },

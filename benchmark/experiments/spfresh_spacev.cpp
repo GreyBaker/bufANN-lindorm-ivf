@@ -43,7 +43,12 @@ public:
         set("Update", args.need("mode") == "static" ? "false" : "true");
         set("UseDirectIO", "false");
         set("InPlace", "false"); set("DisableReassign", "false");
-        set("AppendThreadNum", "1"); set("ReassignThreadNum", "1"); set("ReassignK", "64");
+        auto append_threads = args.number("append-threads", 1);
+        auto reassign_threads = args.number("reassign-threads", 1);
+        spacev::check(append_threads > 0 && append_threads <= 128 &&
+                      reassign_threads > 0 && reassign_threads <= 128, "Invalid SPFresh background workers");
+        set("AppendThreadNum", std::to_string(append_threads));
+        set("ReassignThreadNum", std::to_string(reassign_threads)); set("ReassignK", "64");
         set("SearchInternalResultNum", args.need("effort"));
         set("SearchPostingPageLimit", "4"); set("PostingPageLimit", "4");
         set("MaxCheck", "16324"); set("ResultNum", "10");
