@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed SIFT100M query sweep; workload scripts own preparation and execution."""
+"""Fixed SIFT100M posting-count sweep near Recall@10 0.90 and 0.95."""
 import csv
 import os
 from pathlib import Path
@@ -18,11 +18,22 @@ FULL_COUNT = 100_000_000
 BASE_COUNT = 90_000_000
 DIM = 128
 TIMEOUT_S = 172800
-NLISTS = (1000, 10000, 100000, 200000, 300000, 400000, 500000)
-PROBES = (16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 384, 512)
+NLISTS = (600000, 400000, 300000, 100000, 10000, 1000)
+# Frozen before this experiment using the archived r6615 and r650 wide sweeps.
+# First four probes seek ~0.90 recall; the last four seek ~0.95. These are
+# search windows, not guaranteed recall values or interpolated measurements.
+PROBES_BY_NLIST = {
+    600000: (104, 108, 112, 120, 224, 232, 240, 256),
+    400000: (88, 92, 96, 104, 192, 200, 208, 216),
+    300000: (80, 84, 88, 96, 168, 176, 184, 192),
+    100000: (48, 52, 56, 60, 96, 104, 112, 120),
+    10000: (16, 18, 20, 22, 32, 34, 36, 40),
+    1000: (6, 7, 8, 9, 10, 12, 14, 16),
+}
 PRESET = {
     **DEFAULT_ENV,
     "DATASET": "sift100m", "RECALL_AT": "10",
+    "IVF_NLIST": str(NLISTS[0]), "IVF_NPROBE": str(PROBES_BY_NLIST[NLISTS[0]][0]),
 }
 
 
@@ -44,7 +55,7 @@ def environment():
     env.update(
         DATA_BIN=data, QUERY_BIN=location("QUERY_BIN", Path(dataset) / "query.10K.bin"),
         IVF_BUILD_DIR=build, IVF_PQ_PREFIX=location("IVF_PQ_PREFIX", Path(data).parent / "pq/pq64"),
-        EVAL_TEMPFILES=location("EVAL_TEMPFILES", Path.home() / "project/ann-eval/sift100m-query-grid"),
+        EVAL_TEMPFILES=location("EVAL_TEMPFILES", Path.home() / "project/ann-eval/sift100m-posting-count"),
         EVAL_CACHED=location("EVAL_CACHED", Path.home() / "project/ann-eval/cache"),
         GT_ARTIFACT_DIR=gt,
         GT_BIN_KCACHED=location("GT_BIN_KCACHED", Path(gt) / "sift100m_100000000_gt100.bin"),
@@ -124,7 +135,7 @@ def run():
     with (evidence / "grid.tsv").open("x", newline="") as out:
         grid = csv.writer(out, delimiter="\t")
         grid.writerow(("nlist", "nprobe", "router_breadth"))
-        grid.writerows((nl, np, 128) for nl in NLISTS for np in PROBES)
+        grid.writerows((nl, np, 128) for nl in NLISTS for np in PROBES_BY_NLIST[nl])
     with (evidence / "results.csv").open("x", newline="") as out:
         results = csv.writer(out)
         results.writerow(("nlist", "nprobe", "router_breadth", "recall_at_10_percent", "query_qps", "query_time_s"))
@@ -141,7 +152,7 @@ def run():
                         evidence / f"nl{nlist}-prepare.log", TIMEOUT_S, None,
                         env=dict(prepare_env, IVF_NLIST=str(nlist), EVAL_TEMPFILES=env["EVAL_TEMPFILES"],
                                  GT_BIN_KCACHED=env["GT_BIN_KCACHED"]))
-            for probe in PROBES:
+            for probe in PROBES_BY_NLIST[nlist]:
                 env.update(IVF_NPROBE=str(probe), IVF_RUN_TAG=f"{evidence.name}_np{probe}_rb128")
                 print(f"Query nlist={nlist} nprobe={probe} breadth=128; logs: {evidence}", flush=True)
                 execute(["bash", str(SCRIPT_DIR / "sift/query.sh")],
@@ -155,7 +166,8 @@ def run():
                 (folder / "query.heap.pq.bin").unlink()
                 with (evidence / "heap-cleanup.log").open("a") as log:
                     log.write(str(folder) + "\n")
-    print(f"Completed {len(NLISTS) * len(PROBES)} query passes: {evidence / 'results.csv'}")
+    count = sum(len(PROBES_BY_NLIST[nlist]) for nlist in NLISTS)
+    print(f"Completed {count} query passes: {evidence / 'results.csv'}")
 
 
 def main():

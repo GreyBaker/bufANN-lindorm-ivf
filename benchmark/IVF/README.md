@@ -508,7 +508,7 @@ the call site rather than creating another orchestration layer:
 | `benchmark/IVF/settings.py` | Declared settings, admission and query flag formatting; callers validate warmup before any mutation |
 | `benchmark/IVF/harness.py` | Bundle ownership and common native-open arguments; sequential workload sequencing stays explicit |
 | `benchmark/IVF/common.sh` | Fresh work-directory claims, run-tag output selection and query/sequential prefix GT staging |
-| `benchmark/IVF/experiment.py` | Fixed SIFT100M query sweep, preparation reuse, shared GT and CSV collection |
+| `benchmark/IVF/experiment.py` | Fixed SIFT100M posting-count sweep near 0.90/0.95 recall, preparation reuse, shared GT and CSV collection |
 | `benchmark/IVF/sift/_profile.sh` | Dataset/tool shell bootstrap; sequential and mixed arithmetic remain in separate profiles |
 | `benchmark/scripts/check_gt_coverage.py` | Ordered live-state plans, GT plane layout and cached-row scratch estimates |
 | `include/bufann/ivf_numeric_internal.h` | Unchecked ordered float ADC, double exact-L2 and distance/ID ordering; caller validation remains local |
@@ -737,7 +737,8 @@ a separate tuning set before scoring them.
 ## 4. Configure and run the query sweep
 
 After steps 1–3, run from the repository root in the same persistent Bash terminal.
-`experiment.py` is a Python controller with one fixed SIFT100M query-only mode:
+`experiment.py` is a Python controller with one fixed SIFT100M posting-count,
+query-only mode targeting neighborhoods of **0.90 and 0.95 Recall@10**:
 no selector, arguments or dry run. It does not prepare or execute insertion,
 deletion or mixed workloads.
 Those workloads remain available through the individual prepare/run scripts.
@@ -765,7 +766,7 @@ replace the separate 3B training-assignment cap or guarantee that every graph
 operation fits. Keep guards enabled and retain any subsequent work-limit failure.
 
 ```bash
-export EVAL_TEMPFILES="$HOME/project/ann-eval/sift100m-query-grid"
+export EVAL_TEMPFILES="$HOME/project/ann-eval/sift100m-posting-count"
 export EVAL_CACHED="$HOME/project/ann-eval/cache"
 python3 benchmark/IVF/experiment.py
 ```
@@ -784,14 +785,14 @@ your parent shell's exports.
 |---|---|
 | Training | Full-base LV+, all available logical CPUs (or `IVF_BUILD_THREADS`), seed 0; 10 passes plus final assignment |
 | Routing | PCA-refined for assignment/query; PCA variance 0.95; both rerank factors 3 |
-| Query grid | Seven nlist values × fifteen nprobe values; router breadth 128; Recall@10 |
+| Query grid | Six ordered nlist values × eight nlist-specific probes; router breadth 128; Recall@10 |
 | Resources | 96 GiB build/query allowances, 262144 frames, 8 query workers |
 | Other workers | Preparation OpenMP follows build workers; query/mixed OpenMP remains 16; ANN MKL uses one worker |
 | Shared GT generation | Preparation worker count for OpenMP and MKL in a GT-only child environment |
-| Warmup | 64 serial frozen-centroid queries per pass in the same native process |
+| Warmup | None (`IVF_WARMUP_QUERIES=0`); OS cache is not explicitly evicted |
 | Routing work allowance | 10,000,000,000 counted operations; separate assignment-search guard unchanged |
 
-Each prepare/query/GT command has a fixed **86400-second timeout**, using the
+Each prepare/query/GT command has a fixed **172800-second timeout**, using the
 shared Python process-group runner. Configurations and native processes execute
 sequentially; the complete grid may take days. There are no total/per-index deadline managers.
 Check free space on both input and work/cache filesystems before starting.
@@ -859,16 +860,41 @@ Do not change binaries or build settings between preparations if the goal is reu
 Indexes are prepared or reused in this exact **nlist order**:
 
 ```text
-1000, 10000, 100000, 200000, 300000, 400000, 500000
+600000, 400000, 300000, 100000, 10000, 1000
 ```
 
-Every index uses these **nprobe values**, with requested router breadth **128**:
+Each index uses its own **nprobe values**, with requested router breadth **128**:
 
-```text
-16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 384, 512
-```
+| nlist (execution order) | Probes seeking around 0.90 recall | Probes seeking around 0.95 recall |
+|---|---|---|
+| 600,000 | 104, 108, 112, 120 | 224, 232, 240, 256 |
+| 400,000 | 88, 92, 96, 104 | 192, 200, 208, 216 |
+| 300,000 | 80, 84, 88, 96 | 168, 176, 184, 192 |
+| 100,000 | 48, 52, 56, 60 | 96, 104, 112, 120 |
+| 10,000 | 16, 18, 20, 22 | 32, 34, 36, 40 |
+| 1,000 | 6, 7, 8, 9 | 10, 12, 14, 16 |
 
-There are **105 query passes**, each scoring all 10,000 queries. Up to seven
+The grid is frozen from earlier measurements, not selected adaptively from this
+run's final-query results. The archived
+`eval-data/r6615-sift100m-faiss/sweeps/run-0001/results.csv` supplies measured
+anchors: 600K lists reach 0.90088 at probe 112 and bracket 0.95 between probes
+224 (0.94699) and 256 (0.95346); 400K reaches 0.90254 at 96; 300K brackets
+0.90 at 80/96 and 0.95 at 160/192; 100K brackets them at 48/64 and 96/112.
+At 10K, probes 16/32 reach 0.88648/0.94502, so a few probes above each are
+included. The older r650 wide sweep (summarized in
+`eval-data/sift100m-summary/wide_paramsearch.csv`) supplies the missing
+low-probe 1K anchors: 4/8/16 reach 0.81415/0.91411/0.96571.
+Intermediate probes are **planning estimates**, not previously measured recall
+values. The runner does not read these historical CSVs or import scaled data.
+
+The windows allow some leeway on either side; new training can shift achieved
+recall, especially with discrete low probes at 1K lists. They do not guarantee
+exact 0.90/0.95 points. Keep every measured row, including misses; report actual
+recall. For a threshold comparison, select the fastest actual setting satisfying
+`recall >= target`; do not silently substitute a below-target measurement or
+interpolate QPS. No broad high-recall tail, 200K, 500K or 1M configuration is run.
+
+There are **48 query passes**, each scoring all 10,000 queries. Up to six
 preparations/cache restorations are needed on a fresh root. The initial corpus
 remains **90M of the 100M source rows**; this does not
 silently switch to a 100M-live index. PQ64 and checked GT are reused across
@@ -880,7 +906,10 @@ This is not an exact reproduction of Lindorm's PQ4/SIMD
 implementation or a matched-recall comparison by itself.
 
 Query-only execution forks each immutable base into a **private mutable session
-without updates**. Opening/copying and warmup stay outside native query timing;
+without updates**. There is no explicit query warmup or OS-cache eviction;
+opening, validation and copying can touch pages. This preserves this branch's
+existing execution policy, not the separate r650 SATA/NVMe runner's protocol.
+Opening/copying and any lower-level warmup stay outside native query timing;
 they remain included in process/workflow timing and timeout budgets. After a pass
 exits successfully, its results are validated and its CSV row is flushed, then
 its private `query.heap` and `query.heap.pq.bin` are deleted. Results, neighbors,
@@ -911,7 +940,7 @@ nlist/probe/requested breadth, Recall@10, QPS and query time, with no output-dir
 column. Repeated query-sweep trial records likewise use run tags rather than
 duplicating output-directory paths.
 Native `result.json` and `execution_protocol.json` remain in each tagged run
-under the preparation's `runs/run-0001_np16_rb128/`, etc.
+under the preparation's `runs/run-0001_np104_rb128/`, etc.
 
 The runner stops at the first failure and preserves evidence. A subsequent
 invocation reuses completed preparations and reruns the complete query grid with

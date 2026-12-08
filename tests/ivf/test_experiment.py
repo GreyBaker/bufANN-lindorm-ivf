@@ -20,12 +20,24 @@ import settings
 from settings import ROUTER_BACKEND_ID, build_settings
 
 SCRATCH = None
-NLISTS = [1000, 10000, 100000, 200000, 300000, 400000, 500000]
-PROBES = [16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 384, 512]
+NLISTS = [600000, 400000, 300000, 100000, 10000, 1000]
+PROBES_BY_NLIST = {
+    600000: [104, 108, 112, 120, 224, 232, 240, 256],
+    400000: [88, 92, 96, 104, 192, 200, 208, 216],
+    300000: [80, 84, 88, 96, 168, 176, 184, 192],
+    100000: [48, 52, 56, 60, 96, 104, 112, 120],
+    10000: [16, 18, 20, 22, 32, 34, 36, 40],
+    1000: [6, 7, 8, 9, 10, 12, 14, 16],
+}
 
 
 class ExperimentTests(unittest.TestCase):
     def setUp(self):
+        # Clearing the environment removes USERPROFILE on Windows; freeze home
+        # first so these mocked orchestration tests do not depend on host lookup.
+        self.home = patch.object(Path, 'home', return_value=Path.home())
+        self.home.start()
+        self.addCleanup(self.home.stop)
         self.cpu_count = patch.object(settings, 'logical_processors', return_value=24)
         self.cpu_count.start()
         self.addCleanup(self.cpu_count.stop)
@@ -107,7 +119,7 @@ class ExperimentTests(unittest.TestCase):
     def evidence(self, number=1):
         return self.root / f'output/sweeps/run-{number:04d}'
 
-    def work(self, nlist=1000):
+    def work(self, nlist=600000):
         return self.root / f'output/nlist-{nlist}/sift100m/IVF/query'
 
     def test_fixed_grid_results_and_repeated_preparation_reuse(self):
@@ -116,7 +128,7 @@ class ExperimentTests(unittest.TestCase):
                     IVF_WARMUP_QUERIES='0')
         calls = list(self.calls)
         self.assertEqual([int(c['settings']['nlist']) for c in calls if c['script'] == 'query_prepare'], NLISTS)
-        self.assertEqual([c['script'] for c in calls], (['query_prepare'] + ['query'] * 15) * 7)
+        self.assertEqual([c['script'] for c in calls], (['query_prepare'] + ['query'] * 8) * 6)
         fixed = dict(max_reps='10', trainer_mode='lv-plus', build_threads='24', memory_budget_gb='96',
                      page_size='4096', buffer_frames='262144', optimized_modes='1', pca_variance='0.95',
                      routing_work_limit='10000000000', router_mode='pca-refined', router_rerank_factor='3',
@@ -140,7 +152,7 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(reader.fieldnames, fields)
             rows = list(reader)
         self.assertTrue(all(set(row) == set(fields) for row in rows))
-        expected = [(nl, np, 128) for nl in NLISTS for np in PROBES]
+        expected = [(nl, np, 128) for nl in NLISTS for np in PROBES_BY_NLIST[nl]]
         self.assertEqual([(int(r['nlist']), int(r['nprobe']), int(r['router_breadth'])) for r in rows], expected)
         with (self.evidence() / 'grid.tsv').open() as file:
             self.assertEqual([tuple(map(int, r)) for r in list(csv.reader(file, delimiter='\t'))[1:]], expected)
@@ -148,13 +160,13 @@ class ExperimentTests(unittest.TestCase):
         self.assertIn('--query-only', gt)
         self.assertEqual(gt[gt.index('--num-threads') + 1], '24')
         self.assertIn('--generate', gt)
-        self.assertEqual(len(list((self.root / 'output').rglob('base.heap'))), 7)
-        self.assertEqual(len(list((self.root / 'output').rglob('neighbors.bin'))), 105)
+        self.assertEqual(len(list((self.root / 'output').rglob('base.heap'))), 6)
+        self.assertEqual(len(list((self.root / 'output').rglob('neighbors.bin'))), 48)
         self.assertEqual(list((self.root / 'output').rglob('query.heap*')), [])
-        self.assertEqual(len((self.evidence() / 'heap-cleanup.log').read_text().splitlines()), 105)
+        self.assertEqual(len((self.evidence() / 'heap-cleanup.log').read_text().splitlines()), 48)
         before = {p: p.read_bytes() for p in (self.root / 'output').rglob('*') if p.is_file()}
         self.invoke()
-        self.assertEqual([c['script'] for c in self.calls[len(calls):]], ['query'] * 105)
+        self.assertEqual([c['script'] for c in self.calls[len(calls):]], ['query'] * 48)
         self.assertTrue((self.evidence(2) / 'results.csv').is_file())
         for path, contents in before.items():
             self.assertEqual(path.read_bytes(), contents, str(path))
@@ -176,6 +188,17 @@ class ExperimentTests(unittest.TestCase):
         for key, value in expected.items():
             self.assertIn(f'GT_{key}={value}\n', evidence)
         self.assertIn('MKL_NUM_THREADS=1\n', evidence)
+
+    def test_posting_grid_has_ordered_distinct_legal_probes_and_no_extra_nlists(self):
+        self.assertEqual(list(experiment.NLISTS), NLISTS)
+        self.assertEqual(set(experiment.PROBES_BY_NLIST), set(NLISTS))
+        for nlist in NLISTS:
+            probes = experiment.PROBES_BY_NLIST[nlist]
+            self.assertEqual(list(probes), PROBES_BY_NLIST[nlist])
+            self.assertEqual(list(probes), sorted(set(probes)))
+            self.assertTrue(all(0 < probe <= nlist for probe in probes))
+        self.assertEqual(experiment.PRESET['IVF_NLIST'], '600000')
+        self.assertEqual(experiment.PRESET['IVF_NPROBE'], '104')
 
     def test_explicit_preparation_workers_also_apply_to_gt_not_queries(self):
         self.fail_query = True
@@ -232,7 +255,7 @@ class ExperimentTests(unittest.TestCase):
         for number in (1, 2):
             with self.assertRaisesRegex(ValueError, r'command failed \(7\)'):
                 self.invoke()
-            folder = self.work() / f'runs/run-{number:04d}_np16_rb128'
+            folder = self.work() / f'runs/run-{number:04d}_np104_rb128'
             self.assertTrue((folder / 'query.heap').is_file())
             self.assertTrue((folder / 'query.heap.pq.bin').is_file())
             self.assertEqual(len((self.evidence(number) / 'results.csv').read_text().splitlines()), 1)
@@ -242,7 +265,7 @@ class ExperimentTests(unittest.TestCase):
         self.bad_result = True
         with self.assertRaises(ValueError):
             self.invoke()
-        self.assertTrue((self.work() / 'runs/run-0001_np16_rb128/query.heap').is_file())
+        self.assertTrue((self.work() / 'runs/run-0001_np104_rb128/query.heap').is_file())
         self.assertEqual(len((self.evidence() / 'results.csv').read_text().splitlines()), 1)
 
     def test_partial_preparation_is_never_overwritten(self):
@@ -288,6 +311,7 @@ class ExperimentTests(unittest.TestCase):
             self.assertEqual(env['DATA_BIN'], str(Path.home() / 'project/ann-data/sift100m/base.bin'))
             self.assertEqual(env['IVF_BUILD_DIR'], str(REPO / 'build/ivf-benchmark'))
             self.assertEqual(env['IVF_PQ_PREFIX'], str(Path(env['DATA_BIN']).parent / 'pq/pq64'))
+            self.assertEqual(env['EVAL_TEMPFILES'], str(Path.home() / 'project/ann-eval/sift100m-posting-count'))
         with patch.dict(os.environ, dict(self.env, IVF_MAX_REPS='2', IVF_BUILD_DIR=str(self.root / 'build')), clear=True):
             before = dict(os.environ)
             env = experiment.environment()
