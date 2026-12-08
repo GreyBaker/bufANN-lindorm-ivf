@@ -105,6 +105,43 @@ namespace {
         },
         "progress fault");
   }
+  void heldout_controls() {
+    const std::array<float, 4> measured{1, 2, 3, 4};
+    const std::array<float, 6> warmup{5, 6, 7, 8, 9, 10};
+    ivf_cli::validate_heldout_queries<float>(warmup, measured, 2);
+    rejects([&] {
+      ivf_cli::validate_heldout_queries<float>(measured, measured, 2);
+    }, "overlaps");
+    const std::array<float, 2> overlap{3, 4};
+    rejects([&] {
+      ivf_cli::validate_heldout_queries<float>(overlap, measured, 2);
+    }, "overlaps");
+    rejects([&] {
+      ivf_cli::validate_heldout_queries<float>(warmup, measured, 3);
+    }, "shape");
+    const std::array<float, 2> invalid{5, std::numeric_limits<float>::quiet_NaN()};
+    rejects([&] {
+      ivf_cli::validate_heldout_queries<float>(invalid, measured, 2);
+    }, "Nonfinite");
+    std::array<std::atomic<uint32_t>, 3> seen{};
+    const auto completed = ivf_cli::run_heldout_warmup<float>(
+        warmup, 2, 3, 2, [&](auto row) {
+          require(row.size() == 2 && row[1] == row[0] + 1, "warmup row changed");
+          ++seen[size_t(row[0] - 5) / 2];
+        });
+    require(completed == 3 && seen[0] == 1 && seen[1] == 1 && seen[2] == 1,
+            "held-out parallel warmup skipped or repeated rows");
+    rejects([&] {
+      ivf_cli::run_heldout_warmup<float>(warmup, 2, 3, 8,
+          [](auto) { throw std::runtime_error("held-out query fault"); });
+    }, "held-out query fault");
+    rejects([&] {
+      ivf_cli::run_heldout_warmup<float>(warmup, 2, 4, 2, [](auto) {});
+    }, "shape");
+    rejects([&] {
+      ivf_cli::run_heldout_warmup<float>(warmup, 2, 3, 0, [](auto) {});
+    }, "shape");
+  }
 }  // namespace
 int main() {
   try {
@@ -116,8 +153,9 @@ int main() {
     conversion<int8_t>(signed_values);
     conversion<uint8_t>(unsigned_values);
     selection_and_failures();
-    std::cout << "Frozen-centroid warmup grid, dtype conversion, zero control, "
-                 "counts and failure propagation passed\n";
+    heldout_controls();
+    std::cout << "Centroid and held-out warmup: dtype conversion, overlap/shape "
+                 "checks, parallel counts, zero control and failure propagation passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

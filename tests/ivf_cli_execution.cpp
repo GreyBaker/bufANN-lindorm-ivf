@@ -1167,6 +1167,13 @@ namespace ivf_cli {
       const auto routing = query_routing_request(args, manifest.routing);
       const auto warmup_requested = args.u32("--warmup_queries", defaults::warmup_queries);
       validate_warmup_count(warmup_requested);
+      const bool heldout_warmup = args.has("--warmup_query_file");
+      BinMetadata warmup_vectors{};
+      if (heldout_warmup) {
+        warmup_vectors = inspect_vectors(args.require("--warmup_query_file"), type, dim);
+        check(warmup_requested <= warmup_vectors.rows,
+              "Held-out warmup count exceeds input rows");
+      }
       const auto queries =
           inspect_vectors(args.require("--query_file"), type, dim);
       const bool  has_truth = args.has("--gt_file");
@@ -1175,6 +1182,9 @@ namespace ivf_cli {
         truth = inspect_truth(args.require("--gt_file"), queries.rows,
                               config.recall_at);
       const uint32_t workers = std::min(config.query_threads, queries.rows);
+      const auto workspace_workers =
+          heldout_warmup ? std::max(workers, std::min(config.query_threads, warmup_requested))
+                         : workers;
       const uint64_t result_count = uint64_t(queries.rows) * config.recall_at;
       auto           query_bytes = index->estimated_query_bytes(config);
       uint64_t       bytes = cli_retained(*index);
@@ -1184,12 +1194,17 @@ namespace ivf_cli {
       add(bytes, uint64_t(truth.rows) * truth.cols,
           sizeof(uint32_t) + sizeof(float));
       add(bytes, truth.cols, sizeof(uint32_t));  // sorted GT row scratch
-      add(bytes, workers, query_bytes);
-      add(bytes, workers, 8ull * 1024 * 1024 + sizeof(WorkerStats));
+      add(bytes, workspace_workers, query_bytes);
+      add(bytes, workspace_workers, 8ull * 1024 * 1024 + sizeof(WorkerStats));
       add(bytes,
           1024 * 1024);  // I/O streams, worker handles and control overhead
       uint64_t warmup_row_bytes = 0;
-      if (warmup_requested) {
+      uint64_t warmup_input_bytes = 0;
+      if (heldout_warmup) {
+        add(warmup_input_bytes, uint64_t(warmup_requested) * dim, sizeof(T));
+        add(warmup_input_bytes, queries.rows, sizeof(std::span<const T>));
+        add(bytes, warmup_input_bytes);
+      } else if (warmup_requested) {
         add(warmup_row_bytes, dim, sizeof(T));
         add(warmup_row_bytes, 64);
         add(bytes, warmup_row_bytes);
@@ -1202,6 +1217,15 @@ namespace ivf_cli {
       read_values(input, coordinates, uint64_t(queries.rows) * dim);
       for (T value : coordinates)
         check(std::isfinite(double(value)), "Nonfinite query coordinate");
+      std::vector<T> warmup_coordinates;
+      ArtifactDigest warmup_identity{};
+      if (heldout_warmup) {
+        warmup_identity = artifact_digest(args.require("--warmup_query_file"));
+        std::ifstream warmup_input(args.require("--warmup_query_file"), std::ios::binary);
+        warmup_input.seekg(8);
+        read_values(warmup_input, warmup_coordinates, uint64_t(warmup_requested) * dim);
+        validate_heldout_queries<T>(warmup_coordinates, coordinates, dim);
+      }
       GroundTruth gold;
       if (has_truth)
         gold = load_truth(args.require("--gt_file"), truth);
@@ -1212,14 +1236,25 @@ namespace ivf_cli {
       double   warmup_time_s = 0;
       auto warmup = [&] {
         if (!warmup_requested) return;
-        DriverProgress warming("base_centroid_warmup", warmup_requested,
+        DriverProgress warming(heldout_warmup ? "heldout_query_warmup"
+                                              : "base_centroid_warmup",
+                               warmup_requested,
                                "completed_warmup_queries");
         const auto begin = Clock::now();
-        warmup_completed = run_centroid_warmup<T>(
-            index->router().centroids(), dim, warmup_requested,
-            [&](std::span<const T> vector) {
-              (void) index->query(vector, config, {query_bytes, false, routing});
-            }, [&](uint64_t completed) { warming.observe(completed); });
+        if (heldout_warmup) {
+          warmup_completed = run_heldout_warmup<T>(
+              warmup_coordinates, dim, warmup_requested, config.query_threads,
+              [&](std::span<const T> vector) {
+                (void) index->query(vector, config, {query_bytes, false, routing});
+              });
+          warming.observe(warmup_completed);
+        } else {
+          warmup_completed = run_centroid_warmup<T>(
+              index->router().centroids(), dim, warmup_requested,
+              [&](std::span<const T> vector) {
+                (void) index->query(vector, config, {query_bytes, false, routing});
+              }, [&](uint64_t completed) { warming.observe(completed); });
+        }
         warmup_time_s = seconds(begin);
         warming.finish();
       };
@@ -1390,7 +1425,9 @@ namespace ivf_cli {
       emit("memory_budget_bytes", budget);
       emit("peak_process_rss_mb", peak_rss);
       if (!updating)
-        emit("cache_policy", "uncontrolled_after_full_bundle_hash");
+        emit("cache_policy", heldout_warmup
+             ? "heldout_application_warm_after_full_bundle_hash_os_cache_not_controlled"
+             : "uncontrolled_after_full_bundle_hash");
       if (!updating)
         emit("driver_progress_policy", "phase_boundaries_no_heartbeat_thread");
       emit("query_timing_scope",
@@ -1422,22 +1459,34 @@ namespace ivf_cli {
       emit("warmup_query_count_requested", warmup_requested);
       emit("warmup_time_s", warmup_time_s);
       emit("warmup_row_allowance_bytes", warmup_row_bytes);
+      if (heldout_warmup) {
+        emit("warmup_query_file", args.require("--warmup_query_file"));
+        emit("warmup_input_bytes", warmup_identity.bytes);
+        emit("warmup_input_hash_fnv1a", warmup_identity.hash);
+        emit("warmup_input_allowance_bytes", warmup_input_bytes);
+        emit("warmup_active_query_threads", std::min(config.query_threads, warmup_requested));
+      }
       emit("warmup_policy",
-           warmup_requested ? "frozen_base_centroid_grid_v1" : "none");
+           heldout_warmup ? "heldout_query_file_v1"
+           : warmup_requested ? "frozen_base_centroid_grid_v1" : "none");
       emit("warmup_source_policy",
-           "frozen_base_trained_centroids_only_not_final_queries_or_truth");
-      emit("warmup_centroid_selection",
+           heldout_warmup ? "provided_vector_file_prefix_coordinate_disjoint_from_measured_queries_provenance_caller_supplied"
+                          : "frozen_base_trained_centroids_only_not_final_queries_or_truth");
+      if (!heldout_warmup) emit("warmup_centroid_selection",
            "floor_i_times_nlist_over_requested_round_away_zero_clamp_integer_"
            "dtype");
       emit("warmup_timing_scope",
-           "caller_serial_queries_progress_excluded_from_query_time_included_"
-           "in_driver_workflow");
+           heldout_warmup ? "parallel_warmup_launch_join_excluded_from_query_time_included_in_driver_workflow"
+                          : "caller_serial_queries_progress_excluded_from_query_time_included_in_driver_workflow");
       emit("warmup_results_policy",
            "discarded_not_scored_not_exported_not_in_final_query_stats");
       emit("warmup_cache_scope",
            "same_index_object_buffer_pool_router_no_query_worker_tls_"
            "continuity_claim_no_os_cache_control");
-      if (is_mixed)
+      if (heldout_warmup)
+        emit("query_cache_process_policy",
+             "same_process_same_index_no_reopen_heldout_query_warmup_workers_restarted");
+      else if (is_mixed)
         emit("query_cache_process_policy", "same_process_live_mutable_session_no_checkpoint_no_reopen");
       else if constexpr (std::is_same_v<Index, MutableIndex<T>>)
         emit(
@@ -1460,7 +1509,8 @@ namespace ivf_cli {
                   "centroid_warmup"
                 : "immutable_bundle_opened_in_this_process_no_explicit_warmup");
       emit("cache_state_claim",
-           "open_validation_may_touch_pages_os_cache_not_controlled");
+           heldout_warmup ? "same_index_buffer_pool_warmed_by_heldout_queries_os_cache_not_controlled"
+                          : "open_validation_may_touch_pages_os_cache_not_controlled");
       emit("driver_workflow_time_s", seconds(workflow_start));
       emit("driver_workflow_time_scope",
            "driver_dispatch_through_completed_workload_query_scoring_export_"
@@ -1478,6 +1528,14 @@ namespace ivf_cli {
                 workload == "insert_then_search" || workload == "delete_then_search" ||
                 workload == "search_after_update" || mixed,
             "Unsupported native workload");
+      if (args.has("--warmup_query_file")) {
+        check(workload == "search_only", "warmup_query_file only applies to search_only");
+        check(args.has("--warmup_queries") && args.u32("--warmup_queries") > 0,
+              "warmup_query_file requires explicit positive warmup_queries");
+        check(std::filesystem::weakly_canonical(args.require("--warmup_query_file")) !=
+                  std::filesystem::weakly_canonical(args.require("--query_file")),
+              "Warmup and measured query files must differ");
+      }
       if (args.has("--warmup_queries")) {
         check(workload == "search_only" || workload == "search_after_update" ||
                   workload == "insert_then_search" || workload == "delete_then_search" ||

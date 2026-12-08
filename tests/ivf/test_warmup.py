@@ -8,6 +8,7 @@ import struct
 from ivf_test_support import (
     build_tiny_population, read_results, reserve_attempt as attempt,
     run_native_cli as run, write_truth,
+    write_matrix,
 )
 
 
@@ -108,6 +109,33 @@ def fixture(args, root, dtype, fmt):
         failed = run(cmd)
         assert "only applies to query-producing" in failed.stderr
         assert not output.exists() and not result.exists() and not private.exists()
+    # Real held-out coordinates, not centroids or the final measured queries.
+    heldout = work / "heldout.bin"
+    write_matrix(heldout, [[60, 61, 62], [63, 64, 65], [66, 67, 68]], fmt)
+    cmd, output, _, _, _, gold = command(3)
+    record = run(cmd + ["--warmup_query_file", str(heldout)], "query")
+    assert record["warmup_policy"] == "heldout_query_file_v1"
+    assert record["explicit_warmup_query_count"] == 3
+    assert record["warmup_active_query_threads"] == 2
+    assert record["query_count"] == record["logical_fetch_stages"] == 8
+    assert record["warmup_time_s"] > 0 and record["recall"] == 100
+    assert record["warmup_input_allowance_bytes"] == 3 * 3 * struct.calcsize(fmt) + 8 * 16
+    assert "same_process_same_index_no_reopen" in record["query_cache_process_policy"]
+    assert output.read_bytes() == first
+    for warm_file, count in ((query, 3), (heldout, 0), (heldout, 4)):
+        cmd, output, result, _, _, _ = command(count)
+        run(cmd + ["--warmup_query_file", str(warm_file)])
+        assert not output.exists() and not result.exists()
+    overlap = work / "heldout-overlap.bin"
+    write_matrix(overlap, [queries[-1]], fmt)
+    cmd, output, result, _, _, _ = command(1)
+    failed = run(cmd + ["--warmup_query_file", str(overlap)])
+    assert "overlaps measured query" in failed.stderr
+    assert not output.exists() and not result.exists()
+    cmd, output, result, _, _, _ = command(3)
+    failed = run(cmd + ["--warmup_query_file", str(heldout), "--memory_budget_gb", budget])
+    assert "composed search exceeds workspace" in failed.stderr
+    assert not output.exists() and not result.exists()
     assert hashlib.sha256(data.read_bytes()).hexdigest() == source_hash
     assert all(hashlib.sha256(p.read_bytes()).hexdigest() == digest for p, digest in originals.items())
 

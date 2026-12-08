@@ -22,6 +22,7 @@ int main(int argc, char** argv) {
                              "--recall_at",
                              "--query_threads",
                              "--warmup_queries",
+                             "--warmup_query_file",
                              "--insert_threads",
                              "--insert_input_policy",
                              "--nlist",
@@ -57,8 +58,10 @@ int main(int argc, char** argv) {
              "search_only|insert_only|delete_only|insert_then_search|delete_then_search|search_after_update|mixed\n"
              "  [--pq_prefix PATH] [--gt_file PATH] [--recall_at N] "
              "[--query_threads N]\n"
-              "  [--warmup_queries 0..100000] (default 64, frozen base-centroid "
+             "  [--warmup_queries 0..100000] (default 64, frozen base-centroid "
              "inputs; no GT)\n"
+             "  [--warmup_query_file PATH --warmup_queries N] (search_only; "
+             "held-out vectors, same index/buffer pool; no GT)\n"
              "  [--nprobe N] [--rerank_factor F] [--metric l2]\n"
              "  [--full_data_file PATH --insert_ids_file PATH "
              "--delete_ids_file PATH]\n"
@@ -125,7 +128,8 @@ int main(int argc, char** argv) {
           "--scheduler", "--pool_threads",
          "--query_ratio", "--query_count", "--scheduler_seed", "--router_mode",
          "--router_rerank_factor", "--router_breadth", "--insert_threads",
-          "--insert_input_policy", "--warmup_queries", "--round_schedule",
+          "--insert_input_policy", "--warmup_queries", "--warmup_query_file",
+          "--round_schedule",
           "--round_results_dir"},
         "execution-only setting");
     const auto     type = parse_data_type(args.get("--data_type", "float"));
