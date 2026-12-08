@@ -164,6 +164,16 @@ if(IVF_BUILD_CONTRACT_TESTS)
                      "IVF_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}"
                      "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_heldout_warm.py")
     set_tests_properties(ivf_heldout_warm_orchestration PROPERTIES TIMEOUT 30)
+    add_test(NAME ivf_heldout_index_reuse
+             COMMAND ${CMAKE_COMMAND} -E env
+                     "IVF_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_heldout_indices.py")
+    set_tests_properties(ivf_heldout_index_reuse PROPERTIES TIMEOUT 30)
+    add_test(NAME ivf_heldout_query_inputs
+             COMMAND ${CMAKE_COMMAND} -E env
+                     "IVF_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_heldout_queries.py")
+    set_tests_properties(ivf_heldout_query_inputs PROPERTIES TIMEOUT 30)
     add_test(NAME ivf_test_support
              COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_test_support.py")
     set_tests_properties(ivf_test_support PROPERTIES TIMEOUT 30)

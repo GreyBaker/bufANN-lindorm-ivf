@@ -6,6 +6,16 @@ foreach(tool ivf_build ivf_driver)
     set_target_properties(${tool} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
 endforeach()
 
+# Query preparation filters a deep full-source GT cache to the live prefix.
+# Expose the existing std-only utility in the IVF build tree as well, so a
+# clean IVF node does not need a separately configured DiskANN build.
+if(TARGET BufANN AND NOT MSVC AND NOT TARGET incremental_groundtruth)
+    add_executable(incremental_groundtruth
+        "${IVF_ROOT}/baselines/DiskANN/tests/utils/incremental_groundtruth.cpp")
+    set_target_properties(incremental_groundtruth PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+endif()
+
 # Native execution requires the actual Linux heap backend and opt-in routing.
 if(TARGET ivf_index AND NOT MSVC)
     add_executable(ivf_cost_model "${IVF_ROOT}/tests/ivf_cost_model.cpp")

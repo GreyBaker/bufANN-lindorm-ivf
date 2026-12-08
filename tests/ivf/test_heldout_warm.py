@@ -34,7 +34,7 @@ class HeldoutWarmTests(unittest.TestCase):
             "--query-file", str(self.query), "--gt-file", str(self.truth),
             "--warmup-query-file", str(self.warmup), "--nlist", "2",
             "--nprobes", "1,2", "--warmup-counts", "0,3", "--repeats", "2",
-            "--scope", "tiny_mock", "--output", str(self.root / "output"),
+            "--output", str(self.root / "output"),
         ])
         self.calls = []
 
@@ -75,11 +75,24 @@ class HeldoutWarmTests(unittest.TestCase):
         self.assertEqual({r["warmup_count"] for r in rows}, {0, 3})
         self.assertTrue(all(r["recall_at_10"] == 0.95 for r in rows))
         self.assertTrue(all(r["cache_policy"] == "uncontrolled" for r in rows))
+        self.assertTrue(all("scope" not in r for r in rows))
         plan = json.loads((self.args.output / "plan.json").read_text())
         self.assertIn("sha256", plan["identities"]["warmup_queries"])
         self.assertIn("same_index", plan["warming_policy"])
+        self.assertNotIn("scope", plan["settings"])
         with (self.args.output / "results.csv").open() as stream:
             self.assertEqual(len(list(csv.DictReader(stream))), 8)
+
+    def test_default_repeat_runs_each_condition_once(self):
+        self.args.repeats = experiment.parser().get_default("repeats")
+        self.assertEqual(self.args.repeats, 1)
+        rows = self.run_sweep()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({row["repeat"] for row in rows}, {1})
+        self.assertEqual(
+            {(row["nprobe"], row["warmup_count"]) for row in rows},
+            {(1, 0), (1, 3), (2, 0), (2, 3)},
+        )
 
     def test_eviction_happens_once_immediately_before_each_process(self):
         self.args.drop_caches = True
