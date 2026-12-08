@@ -19,6 +19,7 @@
 #include <cmath>
 #include <climits>
 #include <future>
+#include <stdexcept>
 
 namespace SPTAG::SPANN
 {
@@ -68,6 +69,12 @@ namespace SPTAG::SPANN
         };
 
     public:
+        // RocksDB's shared DB is opened by the constructor and needs no
+        // per-thread block-controller setup/teardown (unlike SPDK). Override
+        // KeyValueIO's unsupported-operation defaults with successful no-ops.
+        bool Initialize(bool = false) override { return true; }
+        bool ExitBlockController(bool = false) override { return true; }
+
         RocksDBIO(const char* filePath, bool usdDirectIO, bool wal = false) {
             dbPath = std::string(filePath);
             //dbOptions.statistics = rocksdb::CreateDBStatistics();
@@ -134,6 +141,9 @@ namespace SPTAG::SPANN
             LOG(Helper::LogLevel::LL_Info, "SPFresh: New Rocksdb: %s\n", filePath);
             if (s != rocksdb::Status::OK()) {
                 LOG(Helper::LogLevel::LL_Error, "\e[0;31mRocksdb Open Error\e[0m: %s\n", s.getState());
+#ifdef SPFRESH_SPACEV_STRICT
+                throw std::runtime_error("RocksDB open: " + s.ToString());
+#endif
             }
         }
 
@@ -163,6 +173,9 @@ namespace SPTAG::SPANN
             }
             else {
                 LOG(Helper::LogLevel::LL_Error, "\e[0;31mError in Get\e[0m: %s, key: %d\n", s.getState(), *((SizeType*)(key.data())));
+#ifdef SPFRESH_SPACEV_STRICT
+                if (!s.IsNotFound()) throw std::runtime_error("RocksDB Get: " + s.ToString());
+#endif
                 return ErrorCode::Fail;
             }
         }
@@ -188,10 +201,15 @@ namespace SPTAG::SPANN
 
             for (int i = 0; i < num_keys; i++) {
                 if (statuses[i] != rocksdb::Status::OK()) {
+                    // Preserve diagnostics before releasing the status array.
+                    const auto status = statuses[i];
                     delete[] slice_keys;
                     delete[] slice_values;
                     delete[] statuses;
-                    LOG(Helper::LogLevel::LL_Error, "\e[0;31mError in MultiGet\e[0m: %s, key: %d\n", statuses[i].getState(), *((SizeType*)(keys[i].data())));
+                    LOG(Helper::LogLevel::LL_Error, "\e[0;31mError in MultiGet\e[0m: %s, key: %d\n", status.getState(), *((SizeType*)(keys[i].data())));
+#ifdef SPFRESH_SPACEV_STRICT
+                    if (!status.IsNotFound()) throw std::runtime_error("RocksDB MultiGet: " + status.ToString());
+#endif
                     return ErrorCode::Fail;
                 }
                 values->push_back(slice_values[i].ToString());
@@ -220,6 +238,9 @@ namespace SPTAG::SPANN
             }
             else {
                 LOG(Helper::LogLevel::LL_Error, "\e[0;31mError in Put\e[0m: %s, key: %d\n", s.getState(), *((SizeType*)(key.data())));
+#ifdef SPFRESH_SPACEV_STRICT
+                throw std::runtime_error("RocksDB Put: " + s.ToString());
+#endif
                 return ErrorCode::Fail;
             }
         }
@@ -240,6 +261,9 @@ namespace SPTAG::SPANN
             }
             else {
                 LOG(Helper::LogLevel::LL_Error, "\e[0;31mError in Merge\e[0m: %s, key: %d\n", s.getState(), key);
+#ifdef SPFRESH_SPACEV_STRICT
+                throw std::runtime_error("RocksDB Merge: " + s.ToString());
+#endif
                 return ErrorCode::Fail;
             }
         }

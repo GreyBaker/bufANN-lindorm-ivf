@@ -1,0 +1,31 @@
+{
+  "dataset": {
+    "base_count": 100000000,
+    "candidate_count": 100000000,
+    "sample_seed": 20261207,
+    "query_seed": 20261208,
+    "query_counts": {"tuning": 2000, "replay": 10000, "end": 10000},
+    "batch_rows": 1000000
+  },
+  "workload": {
+    "epochs": 50,
+    "per_epoch": 1000000,
+    "trace_seed": 20261209,
+    "barriers": [0, 1, 5, 10, 25, 50, 75, 100]
+  },
+  "resources": {
+    "query_threads": 2,
+    "mutation_threads": 2,
+    "ready_timeout_s": 7200,
+    "build_timeout_s": 172800
+  },
+  "gt_depth": 500,
+  "spfresh": {"irns": [32, 48, 64, 96, 128, 192]},
+  "ivf": {
+    "grids": {
+      "400000": [64, 80, 96, 112, 128, 160, 192, 224],
+      "500000": [80, 96, 112, 128, 160, 192, 224, 256]
+    }
+  },
+  "selection": {"targets": [0.90, 0.95], "validation_repeats": 1}
+}

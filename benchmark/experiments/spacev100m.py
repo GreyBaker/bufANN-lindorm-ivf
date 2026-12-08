@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""Prepare signed SPACEV100M inputs, then run SPFresh fully before IVF.
+
+prepare downloads the original matrices when --source/--queries are omitted,
+then prepares the full experiment directly; no pilot or test stage is required.
+Compilation and installation remain operator actions. Run inside the operator's
+resource scope. Successful tasks are reused; failed native attempts are retained
+and retries start from the initial index. See --help for the two commands.
+
+Downloads use https://bigger-ann.s3.amazonaws.com/spacev-1b/ and resume .partial
+files with curl. Existing final files are reused without hashing/redownloading.
+Inputs must remain signed int8/100D: two little-endian uint32 header fields
+(rows, dimensions), then row-major coordinates. See the local
+docs/spacev100m-runbook.md for resumable downloads, installation and launch commands.
+prepare samples disjoint 100M base/candidate pools, splits held-out queries,
+writes the random-live replacement trace, and computes signed exact ground truth
+and live-set recall thresholds; do not supply the public full-dataset GT.
+"""
+
+import argparse
+import configparser
+import copy
+import csv
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+import numpy as np
+
+from spacev_data import (
+    exact_thresholds, gt_planes, header, live_masks, make_trace, materialize_pools,
+    materialize_queries, matrix, neighbors, require, score,
+)
+
+
+PRESET = Path(__file__).with_name("spacev100m-preset.json")
+DATASET_URL = "https://bigger-ann.s3.amazonaws.com/spacev-1b"
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text())
+
+
+def write_json(path, value):
+    with Path(path).open("x") as stream:
+        json.dump(value, stream, separators=(",", ":"), allow_nan=False)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def task(root, name, operation, cleanup=False):
+    directory = Path(root) / "tasks" / name
+    done = directory / "done.json"
+    if done.exists():
+        return read_json(done)
+    attempt = directory / ("attempt-" + uuid.uuid4().hex[:12])
+    attempt.mkdir(parents=True)
+    print(json.dumps({"task": name, "state": "running"}), file=sys.stderr, flush=True)
+    try:
+        result = operation(attempt)
+        work = result.pop("_work", [])
+        write_json(done, result)  # Only independent, fully scored tasks are reusable.
+        if cleanup:
+            # These three exact paths are created by this task, never reusable builds.
+            for path in map(Path, work):
+                if path.parent != attempt or path.name not in (
+                        "work-index", "private.heap", "private.heap.pq.bin"):
+                    raise ValueError("unexpected trial work path")
+                if path.is_dir():
+                    shutil.rmtree(path)
+                elif path.exists():
+                    path.unlink()
+    except BaseException as error:
+        write_json(attempt / "failure.json", {"error": str(error)})
+        raise
+    print(json.dumps({"task": name, "state": "done"}), file=sys.stderr, flush=True)
+    return result
+
+
+def kill_process(process):
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    elif process.poll() is None:
+        process.kill()
+    process.wait()
+
+
+def evict_caches(config, directory):
+    command = ["sh", "-c", "sync && printf '3\\n' > /proc/sys/vm/drop_caches"]
+    if os.geteuid() != 0:
+        command = ["sudo", "-n", *command]
+    with (directory / "cache.log").open("xb") as log:
+        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+        try:
+            require(process.wait(timeout=300) == 0, "post-READY cache eviction failed")
+        except BaseException:
+            kill_process(process)
+            raise
+
+
+def available_cpus():
+    """Use the launcher's allowed CPUs, including taskset/cpuset restrictions."""
+    if hasattr(os, "sched_getaffinity"):
+        return max(1, len(os.sched_getaffinity(0)))
+    return (getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+
+
+def build_allocation(config):
+    """Resolve nproc in the construction allocation, not benchmark affinity."""
+    affinity = (["taskset", "-c", config["build_cpus"]]
+                if config.get("build_cpus") else [])
+    env = os.environ.copy()
+    # nproc honors these variables; inherited benchmark limits must not hide
+    # CPUs explicitly allocated to construction.
+    env.pop("OMP_NUM_THREADS", None)
+    env.pop("OMP_THREAD_LIMIT", None)
+    threads = int(subprocess.check_output(affinity + ["nproc"], env=env, text=True).strip())
+    return affinity, threads
+
+
+def run_process(command, directory, config, ready=False, blas_threads=1, worker_threads=None):
+    """Continuously drain logs while waiting for READY or process completion."""
+    resources = config["profile"]["resources"]
+    # Query/update trajectories run to completion, including for old roots
+    # that still contain native_timeout_s. Only startup and build/GT are timed.
+    timeout = None if ready else resources["build_timeout_s"]
+    env = os.environ.copy()
+    threads = "1" if ready else str(
+        available_cpus() if worker_threads is None else worker_threads)
+    env.update(OMP_NUM_THREADS=threads, OMP_THREAD_LIMIT=threads,
+               MKL_NUM_THREADS=str(blas_threads), OPENBLAS_NUM_THREADS=str(blas_threads))
+    if worker_threads is not None:
+        env.update(OMP_DYNAMIC="FALSE", MKL_DYNAMIC="FALSE")
+    write_json(directory / "command.json", {"argv": list(map(str, command)), "timeout_s": timeout})
+    process = subprocess.Popen(list(map(str, command)), stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               encoding="utf-8", errors="replace", bufsize=1,
+                               start_new_session=True, env=env)
+    notifications = queue.Queue()
+
+    def read_output():
+        try:
+            with (directory / "stdout.log").open("x") as log:
+                for line in process.stdout:
+                    log.write(line)
+                    log.flush()
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                    if line.rstrip("\r\n") == "SPACEV_READY":
+                        notifications.put(("ready", None))
+            notifications.put(("eof", None))
+        except BaseException as error:
+            notifications.put(("error", error))
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    start, released = time.monotonic(), False
+
+    def remaining():
+        if ready and not released:
+            return max(.001, start + resources["ready_timeout_s"] - time.monotonic())
+        return None if timeout is None else max(.001, start + timeout - time.monotonic())
+
+    try:
+        while True:
+            try:
+                kind, error = notifications.get(timeout=remaining())
+            except queue.Empty:
+                raise TimeoutError("native READY deadline exceeded" if ready else
+                                   "build/GT deadline exceeded")
+            if kind == "error":
+                raise error
+            if kind == "eof":
+                break
+            require(ready and not released, "unexpected/duplicate SPACEV_READY")
+            evict_caches(config, directory)
+            process.stdin.write("START\n")
+            process.stdin.flush()
+            process.stdin.close()
+            released = True
+        code = process.wait(timeout=remaining())
+        require(code == 0, f"native exit status {code}")
+        require(not ready or released, "native exited without READY/START")
+    except BaseException:
+        kill_process(process)
+        raise
+    finally:
+        reader.join(timeout=5)
+        process.stdout.close()
+        if not process.stdin.closed:
+            process.stdin.close()
+
+
+def tool_paths(args):
+    ivf, sp, pq = args.ivf_build_dir.resolve(), args.spfresh_build_dir.resolve(), args.pq_build_dir.resolve()
+    def pq_tool(name):
+        return pq / name if (pq / name).is_file() else pq / "tests" / name
+    return {"ivf_build": str(ivf / "tests/ivf_build"),
+            "ivf_spacev": str(ivf / "tests/ivf_spacev"),
+            "spfresh_spacev": str(sp / "bin/spfresh_spacev"),
+            "ssdserving": str(sp / "bin/ssdserving"),
+            "gt": str(args.gt_tool.resolve() if args.gt_tool else ivf / "tests/bufann_gt_computer"),
+            "pq_pivots": str(pq_tool("build_pq_pivot_standalone")),
+            "pq_codes": str(pq_tool("build_pq_codes_standalone"))}
+
+
+def download_dataset(directory, name):
+    """Keep large partial downloads resumable; never overwrite a final file."""
+    path = Path(directory) / name
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".partial")
+        print(f"Downloading {name} to {path}", file=sys.stderr, flush=True)
+        subprocess.run(["curl", "--fail", "--location", "--retry", "3",
+                        "--continue-at", "-", "--output", str(partial),
+                        f"{DATASET_URL}/{name}"], check=True)
+        partial.rename(path)
+    return path
+
+
+def prepare_config(args):
+    root = args.root.resolve()
+    path = root / "experiment.json"
+    config = read_json(path) if path.exists() else None
+    profile = config["profile"] if config else read_json(PRESET)
+    require(profile["dataset"]["base_count"] == profile["dataset"]["candidate_count"] == 100000000,
+            "SpaceV100M requires two 100M pools")
+    if config:
+        require(args.gt_depth in (None, config["profile"]["gt_depth"]),
+                "GT depth is frozen; use a fresh root with --inputs-from to deepen GT")
+        for field in ("source", "queries"):
+            value = getattr(args, field)
+            require(value is None or str(value.resolve()) == config[field],
+                    f"{field} differs from the prepared experiment")
+        require(args.epochs in (None, config["profile"]["workload"]["epochs"]),
+                "prepared horizon is frozen; use run --epochs to shorten execution")
+        return config
+    for field in ("ivf_build_dir", "spfresh_build_dir", "pq_build_dir"):
+        require(getattr(args, field), f"--{field.replace('_', '-')} is required for a new root")
+    tools = tool_paths(args)
+    for tool in tools.values():
+        require(Path(tool).is_file() and os.access(tool, os.X_OK), f"missing executable: {tool}")
+    downloads = (args.download_dir or root.parent / "downloads").resolve()
+    source = (args.source.resolve() if args.source else
+              download_dataset(downloads, "base.1B.i8bin"))
+    queries = (args.queries.resolve() if args.queries else
+               download_dataset(downloads, "query.30K.i8bin"))
+    n, dim = header(source)
+    qn, qdim = header(queries)
+    require(200000000 <= n <= 1999999998 and dim == qdim == 100 and qn >= 22000,
+            "requires >=200M signed-int8 D100 source rows and >=22K independent queries")
+    require(not os.path.samefile(source, queries), "queries must be independent of the source pool")
+    root.parent.mkdir(parents=True, exist_ok=True)
+    epochs = profile["workload"]["epochs"] if args.epochs is None else args.epochs
+    require(1 <= epochs <= 100, "--epochs must be in [1,100]")
+    profile["workload"]["epochs"] = epochs
+    profile["workload"]["barriers"] = sorted(
+        {b for b in profile["workload"]["barriers"] if b <= epochs} | {epochs})
+    profile["gt_depth"] = profile["gt_depth"] if args.gt_depth is None else args.gt_depth
+    require(profile["gt_depth"] >= 10, "--gt-depth must be >=10")
+    config = {"id": uuid.uuid4().hex[:12], "source": str(source), "queries": str(queries),
+              "source_header": [n, dim], "query_header": [qn, qdim], "tools": tools,
+              "profile": profile, "label": "spacev100m" if epochs == 100 else f"spacev100m-{epochs}-epochs"}
+    if args.inputs_from:
+        prior = args.inputs_from.resolve()
+        old = read_json(prior / "experiment.json")
+        require(old["source"] == str(source) and old["queries"] == str(queries)
+                and old["profile"]["dataset"] == profile["dataset"], "shared inputs differ")
+        config["inputs_from"] = str(prior)
+    root.mkdir(exist_ok=True)
+    write_json(path, config)
+    return config
+
+
+def prepare(root, config):
+    profile = config["profile"]
+    dataset, workload = profile["dataset"], profile["workload"]
+    shared = {}
+    prior = Path(config["inputs_from"]) if config.get("inputs_from") else None
+    old = read_json(prior / "experiment.json") if prior else None
+    for name in ("inputs", "queries", "trace"):
+        if prior and (name != "trace" or old["profile"]["workload"] == workload):
+            shared[name] = task(root, name, lambda _, name=name:
+                                read_json(prior / "tasks" / name / "done.json"))
+            continue
+        def operation(attempt, name=name):
+            output = attempt / name
+            if name == "inputs":
+                identity = materialize_pools(config["source"], output, dataset["base_count"],
+                                             dataset["candidate_count"], dataset["sample_seed"],
+                                             dataset["batch_rows"])
+            elif name == "queries":
+                identity = materialize_queries(config["queries"], output, dataset["query_counts"],
+                                               dataset["query_seed"])
+            else:
+                identity = make_trace(output, dataset["base_count"], dataset["candidate_count"],
+                                      workload["per_epoch"], workload["epochs"], workload["trace_seed"])
+            return {"path": str(output), "identity": identity}
+        shared[name] = task(root, name, operation)
+
+    def ground_truth(attempt):
+        output = attempt / "union.gt.bin"
+        # GT is one memory-heavy native process, parallelized over every CPU
+        # allowed to the launcher. Do not cap it at the ANN build worker count
+        # or launch duplicate 20+ GB distance-matrix workspaces in processes.
+        threads = available_cpus()
+        run_process([config["tools"]["gt"], "--data_type", "int8",
+                     "--base_file", Path(shared["inputs"]["path"]) / "combined.bin",
+                     "--query_file", Path(shared["queries"]["path"]) / "all.bin",
+                     "--K", profile["gt_depth"], "--gt_file", output,
+                     "--num_threads", threads], attempt, config,
+                    blas_threads=threads, worker_threads=threads)
+        return {"path": str(output)}
+    if (prior and old["profile"]["gt_depth"] == profile["gt_depth"]
+            and (prior / "tasks/gt/done.json").exists()):
+        shared["gt"] = task(root, "gt", lambda _: read_json(prior / "tasks/gt/done.json"))
+    else:
+        shared["gt"] = task(root, "gt", ground_truth)
+
+    shared["thresholds"] = task(root, "thresholds",
+                                lambda attempt: make_thresholds(attempt, shared, profile))
+    return shared
+
+
+def make_thresholds(attempt, shared, profile, known=None):
+    """Reuse existing boundaries; a shortened run needs its own end boundary."""
+    dataset, workload = profile["dataset"], profile["workload"]
+    vectors = matrix(Path(shared["inputs"]["path"]) / "combined.bin")
+    queries = matrix(Path(shared["queries"]["path"]) / "all.bin")
+    ids, _ = gt_planes(shared["gt"]["path"], len(queries))
+    paths = dict(known or {})
+    for epoch, active in live_masks(shared["trace"]["path"], dataset["base_count"],
+                                    len(vectors), workload["epochs"]):
+        cohorts = ["tuning"] if epoch == 0 else []
+        if epoch in workload["barriers"]:
+            cohorts.append("replay")
+        if epoch == workload["epochs"]:
+            cohorts.append("end")
+        for cohort in cohorts:
+            key = f"{cohort}:{epoch}"
+            if key in paths:
+                continue
+            info = shared["queries"]["identity"]["cohorts"][cohort]
+            sl = slice(info["offset"], info["offset"] + info["count"])
+            values = exact_thresholds(vectors, queries[sl], ids[sl], active)
+            output = attempt / f"{cohort}-{epoch}.npy"
+            np.save(output, values, allow_pickle=False)
+            paths[key] = str(output)
+    return paths
+
+
+def run_horizon(config):
+    """Shorten execution without rewriting the frozen inputs/trace or config."""
+    epochs = config.get("run_epochs")
+    if epochs is None:
+        return config
+    workload = config["profile"]["workload"]
+    require(1 <= epochs <= workload["epochs"], "--epochs must be within the prepared horizon")
+    if epochs == workload["epochs"]:
+        return config
+    result = copy.deepcopy(config)
+    workload = result["profile"]["workload"]
+    workload["epochs"] = epochs
+    workload["barriers"] = sorted({b for b in workload["barriers"] if b <= epochs} | {0, epochs})
+    result["label"] = f"spacev100m-{epochs}-epochs"
+    return result
+
+
+def ini_config():
+    result = configparser.ConfigParser(interpolation=None)
+    result.optionxform = str
+    return result
+
+
+def write_ini(path, config):
+    with path.open("x") as stream:
+        config.write(stream, space_around_delimiters=False)
+
+
+def spfresh_build_ini(index, base, threads):
+    config = ini_config()
+    threads = str(threads)
+    config.read_dict({
+        "Base": {"ValueType": "Int8", "DistCalcMethod": "L2", "IndexAlgoType": "BKT",
+                 "Dim": "100", "VectorPath": str(base), "VectorType": "DEFAULT",
+                 "VectorSize": "100000000", "QueryPath": "", "QueryType": "DEFAULT",
+                 "WarmupPath": "", "WarmupType": "DEFAULT", "TruthPath": "",
+                 "TruthType": "DEFAULT", "GenerateTruth": "false",
+                 "IndexDirectory": str(index), "HeadIndexFolder": "head_index",
+                 "DeletedIDs": str(index / "DeletedIDs.bin")},
+        "SelectHead": {"isExecute": "true", "TreeNumber": "1", "BKTKmeansK": "32",
+                       "BKTLeafSize": "8", "SamplesNumber": "1000", "NumberOfThreads": threads,
+                       "SelectThreshold": "12", "SplitFactor": "6", "SplitThreshold": "25", "Ratio": "0.1"},
+        "BuildHead": {"isExecute": "true", "NeighborhoodSize": "32", "TPTNumber": "32",
+                      "TPTLeafSize": "2000", "MaxCheck": "16324", "MaxCheckForRefineGraph": "16324",
+                      "RefineIterations": "3", "NumberOfThreads": threads},
+        "BuildSSDIndex": {"isExecute": "true", "BuildSsdIndex": "true", "InternalResultNum": "64",
+                          "ReplicaCount": "8", "PostingPageLimit": "4", "NumberOfThreads": threads,
+                          "MaxCheck": "4096", "TmpDir": str(index / "tmp"), "UseKV": "true",
+                          "SsdInfoFile": str(index / "SsdInfoFile"), "SSDIndex": "SPTAGFullList.bin",
+                          "LogFile": str(index / "ssd_build.log"), "ExcludeHead": "true",
+                          "KVPath": str(index / "KVDatabase")},
+        "SearchSSDIndex": {"isExecute": "false"}})
+    return config
+
+
+def merge_spfresh_loader(build_ini, head_loader, output):
+    build, head, merged = ini_config(), ini_config(), ini_config()
+    build.read(build_ini)
+    require(head.read(head_loader), "SPFresh did not produce head_index/indexloader.ini")
+    merged["Index"] = {"IndexAlgoType": "SPANN", "ValueType": "Int8"}
+    for section in ("Base", "SelectHead", "BuildHead", "BuildSSDIndex"):
+        merged[section] = dict(build[section])
+    for key, value in head["Index"].items():
+        if key not in ("IndexAlgoType", "ValueType"):
+            merged["BuildHead"][key] = value
+    write_ini(output, merged)
+
+
+def copy_spfresh(source, destination):
+    source, destination = Path(source), Path(destination)
+    shutil.copytree(source, destination, copy_function=shutil.copyfile,
+                    ignore=shutil.ignore_patterns(".spacev-trial"))
+    for path in destination.rglob("*.ini"):
+        path.write_text(path.read_text().replace(str(source), str(destination)))
+    (destination / ".spacev-trial").write_text(str(destination.parent.resolve()) + "\n")
+    return destination
+
+
+def build_spfresh(root, config, shared):
+    def operation(attempt):
+        affinity, threads = build_allocation(config)
+        index = attempt / "index"
+        index.mkdir()
+        (index / "tmp").mkdir()
+        ini = index / "build.ini"
+        write_ini(ini, spfresh_build_ini(index, Path(shared["inputs"]["path"]) / "base.bin",
+                                        threads))
+        run_process(affinity + [config["tools"]["ssdserving"], ini], attempt, config,
+                    worker_threads=threads)
+        merge_spfresh_loader(ini, index / "head_index/indexloader.ini", index / "indexloader.ini")
+        with (index / "SsdInfoFile").open("rb") as stream:
+            postings, columns = struct.unpack("<II", stream.read(8))
+        return {"index": str(index), "engine": "spfresh", "actual_postings": postings,
+                "posting_info_columns": columns, "target_head_ratio": .1,
+                "build_threads": threads}
+    return task(root, "spfresh-build", operation)
+
+
+def ivf_build_settings(nlist, threads):
+    return {"nlist": nlist, "sample_rate": 1, "max_reps": 10, "seed": 0,
+            "build_threads": threads,
+            "memory_budget_gb": 96, "page_size": 4096, "buffer_frames": 262144,
+            "router_degree": 16, "construction_breadth": 200, "query_breadth": 128,
+            "insert_breadth": 64, "router_seed": 100, "optimized_modes": 1, "refine_ef": 128,
+            "pca_variance": .95, "routing_work_limit": 10000000000, "trainer_mode": "lv-plus",
+            "init": "random_partition", "training_breadth": 64, "training_rerank_factor": 3,
+            "training_refine_breadth": 128, "router_mode": "pca-refined", "router_rerank_factor": 3}
+
+
+def build_pq(root, config, shared):
+    def pivots(attempt):
+        prefix = attempt / "pq64"
+        run_process([config["tools"]["pq_pivots"], "int8",
+                     Path(shared["inputs"]["path"]) / "base.bin", prefix, 64], attempt, config)
+        return {"prefix": str(prefix)}
+    pivot = task(root, "pq-pivots", pivots)
+    def codes(attempt):
+        source = Path(pivot["prefix"])
+        for path in source.parent.glob(source.name + "*"):
+            shutil.copyfile(path, attempt / path.name)
+        prefix = attempt / "pq64"
+        run_process([config["tools"]["pq_codes"], "int8",
+                     Path(shared["inputs"]["path"]) / "combined.bin", prefix, 64, 200000000],
+                    attempt, config)
+        return {"prefix": str(prefix)}
+    return task(root, "pq-codes", codes)
+
+
+def build_ivf(root, config, shared, pq, nlist):
+    def operation(attempt):
+        # Construction has its own CPU allocation, independent of the smaller
+        # affinity/worker counts used to measure queries and replacements.
+        affinity, threads = build_allocation(config)
+        prefix = attempt / "index"
+        command = affinity + [config["tools"]["ivf_build"], "--validate_inputs", 0, "--data_type", "int8",
+                   "--metric", "l2", "--dim", 100, "--base_count", 100000000,
+                   "--data_file", Path(shared["inputs"]["path"]) / "combined.bin",
+                   "--pq_prefix", pq["prefix"], "--index_prefix", prefix]
+        for key, value in ivf_build_settings(nlist, threads).items():
+            command.extend(("--" + key, value))
+        run_process(command, attempt, config, worker_threads=threads)
+        return {"index": str(prefix), "engine": "ivf", "nlist": nlist,
+                "build_threads": threads}
+    return task(root, f"ivf-{nlist}-build", operation)
+
+
+def collect_native(native, mode, static_cohort, shared, config, metadata):
+    complete = read_json(native / "complete.json")
+    require(complete.get("version") == 1 and complete.get("mode") == mode, "native run incomplete")
+    records = [json.loads(line) for line in (native / "events.jsonl").read_text().splitlines()]
+    profile = config["profile"]
+    dataset, workload = profile["dataset"], profile["workload"]
+    expected = []
+    if mode == "static":
+        expected.append(("query", "static", 0))
+    else:
+        if mode == "replay":
+            expected.append(("query", "replay", 0))
+        for epoch in range(1, workload["epochs"] + 1):
+            expected.append(("mixed", None, epoch))
+            if mode == "replay" and epoch in workload["barriers"]:
+                expected.append(("query", "replay", epoch))
+        expected.append(("query", "end", workload["epochs"]))
+    require([(r["kind"], r.get("cohort"), r["epoch"]) for r in records] == expected,
+            "native event counts/order mismatch")
+    vectors = matrix(Path(shared["inputs"]["path"]) / "combined.bin")
+    masks = live_masks(shared["trace"]["path"], dataset["base_count"], len(vectors), workload["epochs"])
+    mask_epoch, active = next(masks)
+    for record in records:
+        epoch = record["epoch"]
+        if record["kind"] == "mixed":
+            require(record["insert_count"] == record["delete_count"] == workload["per_epoch"]
+                    and record["live_count"] == dataset["base_count"], "native mutation counts mismatch")
+        else:
+            cohort = static_cohort if record["cohort"] == "static" else record["cohort"]
+            require(record["query_count"] == dataset["query_counts"][cohort], "query count mismatch")
+            while mask_epoch < epoch:
+                mask_epoch, active = next(masks)
+            query = matrix(Path(shared["queries"]["path"]) / f"{cohort}.bin")
+            ids, distances = neighbors(native / record["neighbors"], len(query))
+            threshold = np.load(shared["thresholds"][f"{cohort}:{epoch}"], allow_pickle=False)
+            record["recall_at_10"] = score(vectors, query, ids, distances, threshold, active)
+            record["scored_cohort"] = cohort
+            if record["cohort"] in ("replay", "end"):
+                record[record["cohort"] + "_recall_at_10"] = record["recall_at_10"]
+        record.update(metadata)
+        record.update(experiment_id=config["id"], label=config["label"],
+                      replacement_fraction=epoch * workload["per_epoch"] / dataset["base_count"])
+    return records
+
+
+def query_workers(config, engine):
+    if engine == "spfresh" and config.get("spfresh_search_workers") is not None:
+        return config["spfresh_search_workers"]
+    return config["profile"].get("resources", {}).get("query_threads", 2)
+
+
+def trial_group(config, build):
+    if build["engine"] != "spfresh":
+        return f"ivf-{build['nlist']}"
+    workers = query_workers(config, "spfresh")
+    # Keep default task identities compatible; never reuse two-worker
+    # measurements or selections for the optional concurrency experiment.
+    return "spfresh" if workers == 2 else f"spfresh-{workers}search"
+
+
+def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
+    engine = build["engine"]
+    group = trial_group(config, build)
+    workers = query_workers(config, engine)
+    mode = "replay" if phase == "updates" else "static"
+    cohort = "tuning" if phase == "tuning" else "replay"
+    def operation(attempt):
+        index = build["index"]
+        if engine == "spfresh":
+            index = copy_spfresh(index, attempt / "work-index")
+        native = attempt / "native"  # Native creates it; it must not already exist.
+        profile = config["profile"]
+        schedule = Path(shared["trace"]["path"]) / "schedule.tsv"
+        if mode == "replay":
+            # Keep the saved full trace intact; native execution consumes only
+            # this horizon's prefix, including its independent final query pass.
+            lines = schedule.read_text().splitlines(keepends=True)
+            epochs = profile["workload"]["epochs"]
+            require(len(lines) >= epochs, "saved trace is shorter than the requested horizon")
+            schedule = attempt / "schedule.tsv"
+            schedule.write_text("".join(lines[:epochs]))
+        command = [config["tools"][engine + "_spacev"], "--mode", mode, "--index", index,
+                   "--source", Path(shared["inputs"]["path"]) / "combined.bin",
+                   "--query", Path(shared["queries"]["path"]) / f"{cohort}.bin",
+                   "--end-query", Path(shared["queries"]["path"]) / "end.bin",
+                   "--schedule", schedule,
+                   "--barriers", ",".join(map(str, profile["workload"]["barriers"])),
+                   "--base-count", 100000000, "--effort", effort, "--output", native,
+                    "--query-threads", workers,
+                   "--mutation-threads", profile["resources"].get("mutation_threads", 2), "--budget-gb", 90,
+                   "--buffer-frames", 262144]
+        run_process(command, attempt, config, ready=True)
+        rows = collect_native(native, mode, cohort, shared, config, {
+            "engine": engine, "nlist": build.get("nlist"), "effort": effort,
+            "actual_postings": build.get("actual_postings"),
+            "target_head_ratio": build.get("target_head_ratio"),
+            "query_threads": workers,
+            "mutation_threads": profile["resources"].get("mutation_threads", 2),
+            "trajectory_epochs": profile["workload"]["epochs"] if mode == "replay" else 0,
+            "phase": phase, "repeat": repeat, "configuration_id": f"{group}-{effort}",
+            "artifacts": str(native)})
+        write_json(attempt / "metrics.json", rows)
+        work = [attempt / "work-index"] if engine == "spfresh" else [
+            p for p in (attempt / "private.heap", attempt / "private.heap.pq.bin") if p.exists()]
+        return {"rows": rows, "effort": effort, "_work": list(map(str, work))}
+    epochs = config["profile"]["workload"]["epochs"]
+    # Preserve legacy 100-epoch task IDs, but never reuse those trajectories as
+    # shortened ones. Initial-index tuning/validation remains reusable.
+    suffix = f"-{epochs}epochs" if mode == "replay" and epochs != 100 else ""
+    result = task(root, f"{group}-{effort}-{phase}-{repeat}{suffix}", operation, cleanup)
+    export_results(root)
+    return result
+
+
+def select_points(points, targets):
+    selected, missed = {}, []
+    for target in targets:
+        eligible = [p for p in points if p["rows"][0]["recall_at_10"] >= target]
+        if eligible:
+            best = max(eligible, key=lambda p: p["rows"][0]["query_qps"])
+            selected.setdefault(best["effort"], []).append(target)
+        else:
+            missed.append(target)
+    return {"selected": [{"effort": e, "targets": t} for e, t in selected.items()], "missed": missed}
+
+
+def run_engine(root, config, shared, build, grid, cleanup):
+    group = trial_group(config, build)
+    points = [trial(root, config, shared, build, e, "tuning", cleanup=cleanup) for e in grid]
+    selection = select_points(points, config["profile"]["selection"]["targets"])
+    report = Path(root) / "tasks" / group / "selection.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(json.dumps(selection, separators=(",", ":")) + "\n")
+    if selection["missed"]:
+        print(f"{group}: missed recall targets {selection['missed']}", file=sys.stderr, flush=True)
+    selected = selection["selected"]
+    for repeat in range(1, config["profile"]["selection"]["validation_repeats"] + 1):
+        for item in (selected if repeat % 2 else list(reversed(selected))):
+            trial(root, config, shared, build, item["effort"], "validation", repeat, cleanup)
+    for item in selected:
+        trial(root, config, shared, build, item["effort"], "updates", cleanup=cleanup)
+
+
+def run_all(root, config, cleanup=False):
+    effective = run_horizon(config)
+    # Prepare against the original config so cached inputs remain valid for
+    # resuming its full horizon later. Only missing shortened-run GT boundaries
+    # are derived below; no union GT or index is rebuilt.
+    shared = prepare(root, config)
+    if effective is not config:
+        known = shared["thresholds"]
+        thresholds = task(root, f"thresholds-{effective['profile']['workload']['epochs']}epochs",
+                          lambda attempt: make_thresholds(attempt, shared, effective["profile"], known))
+        shared = {**shared, "thresholds": thresholds}
+    config = effective
+    sp = build_spfresh(root, config, shared)
+    run_engine(root, config, shared, sp, config["profile"]["spfresh"]["irns"], cleanup)
+    pq = build_pq(root, config, shared)
+    for nlist, grid in config["profile"]["ivf"]["grids"].items():
+        build = build_ivf(root, config, shared, pq, int(nlist))
+        run_engine(root, config, shared, build, grid, cleanup)
+
+
+def export_results(root):
+    rows = []
+    for done in sorted((Path(root) / "tasks").glob("*/done.json")):
+        rows.extend(read_json(done).get("rows", []))
+    for failure in sorted((Path(root) / "tasks").glob("*/attempt-*/failure.json")):
+        rows.append({"phase": failure.parent.parent.name, "failure": read_json(failure)["error"],
+                     "artifacts": str(failure.parent)})
+    fields = sorted({key for row in rows for key in row})
+    temporary = Path(root) / "results.csv.tmp"
+    with temporary.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(temporary, Path(root) / "results.csv")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    prep = commands.add_parser("prepare", help="download dataset, materialize inputs, trace and signed GT")
+    run = commands.add_parser("run", help="SPFresh fully, then configured IVF grids; resume done tasks")
+    for command in (prep, run):
+        command.add_argument("--root", type=Path, required=True)
+    for field in ("ivf-build-dir", "spfresh-build-dir", "pq-build-dir", "gt-tool",
+                  "inputs-from"):
+        prep.add_argument("--" + field, type=Path)
+    prep.add_argument("--source", type=Path, help="existing signed-int8 base file; otherwise download it")
+    prep.add_argument("--queries", type=Path, help="existing query file; otherwise download it")
+    prep.add_argument("--download-dir", type=Path,
+                      help="download cache; default <root parent>/downloads")
+    prep.add_argument("--epochs", type=int, help="default 50; use 100 for the full paper horizon")
+    prep.add_argument("--gt-depth", type=int, help="defaults to the preset")
+    run.add_argument("--cleanup-work-indexes", action="store_true",
+                     help="remove exact successful trial copies after scored done.json; retain failed copies")
+    run.add_argument("--build-cpus", "--ivf-build-cpus", dest="build_cpus",
+                     help="taskset CPU list for SPFresh/IVF construction; nproc runs in this allocation")
+    run.add_argument("--epochs", type=int,
+                     help="shorten to a prefix of the prepared horizon; reuse builds and tuning")
+    run.add_argument("--spfresh-search-workers", type=int, choices=(2, 8),
+                     help="override SPFresh search workers only; 8 uses separate trials and selection")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "prepare":
+            config = prepare_config(args)
+            prepare(args.root.resolve(), config)
+        else:
+            config = read_json(args.root / "experiment.json")
+            if args.build_cpus:
+                config["build_cpus"] = args.build_cpus
+            if args.epochs is not None:
+                config["run_epochs"] = args.epochs
+            if args.spfresh_search_workers is not None:
+                config["spfresh_search_workers"] = args.spfresh_search_workers
+            try:
+                run_all(args.root.resolve(), config, args.cleanup_work_indexes)
+            finally:
+                export_results(args.root)
+        print(json.dumps({"state": "done", "command": args.command}))
+        return 0
+    except Exception as error:
+        print(json.dumps({"state": "failed", "error": str(error)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

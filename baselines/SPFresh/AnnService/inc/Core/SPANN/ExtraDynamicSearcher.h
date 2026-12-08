@@ -22,6 +22,7 @@
 #include <numeric>
 #include <utility>
 #include <random>
+#include <stdexcept>
 #include <tbb/concurrent_hash_map.h>
 
 #ifdef ROCKSDB
@@ -50,7 +51,12 @@ namespace SPTAG::SPANN {
             ~MergeAsyncJob() {}
 
             inline void exec(IAbortOperation* p_abort) override {
+#ifdef SPFRESH_SPACEV_STRICT
+                if (m_extraIndex->MergePostings(m_index, headID, !disableReassign) != ErrorCode::Success)
+                    throw std::runtime_error("SPFresh merge job failed");
+#else
                 m_extraIndex->MergePostings(m_index, headID, !disableReassign);
+#endif
                 if (m_callback != nullptr) {
                     m_callback();
                 }
@@ -72,7 +78,12 @@ namespace SPTAG::SPANN {
             ~SplitAsyncJob() {}
 
             inline void exec(IAbortOperation* p_abort) override {
+#ifdef SPFRESH_SPACEV_STRICT
+                if (m_extraIndex->Split(m_index, headID, !disableReassign) != ErrorCode::Success)
+                    throw std::runtime_error("SPFresh split job failed");
+#else
                 m_extraIndex->Split(m_index, headID, !disableReassign);
+#endif
                 if (m_callback != nullptr) {
                     m_callback();
                 }
@@ -105,6 +116,31 @@ namespace SPTAG::SPANN {
         class SPDKThreadPool : public Helper::ThreadPool
         {
         public:
+#ifdef SPFRESH_SPACEV_STRICT
+            std::atomic_uint64_t failedJobs{0};
+            std::shared_ptr<std::atomic_uint64_t> pending =
+                std::make_shared<std::atomic_uint64_t>(0);
+            void add(Job* job) {
+                ++(*pending);
+                try { Helper::ThreadPool::add(job); }
+                catch (...) { --(*pending); delete job; throw; }
+            }
+            bool experimentNext(Job*& job) {
+                std::unique_lock<std::mutex> lock(m_lock);
+                while (m_jobs.empty() && !m_abort.ShouldAbort()) m_cond.wait(lock);
+                if (m_abort.ShouldAbort()) return false;
+                job = m_jobs.front();
+                m_jobs.pop();
+                // Claim the running job before publishing an empty queue.
+                ++currentJobs;
+                return true;
+            }
+            bool experimentFinished() {
+                std::lock_guard<std::mutex> lock(m_lock);
+                if (failedJobs.load()) throw std::runtime_error("SPFresh background maintenance failed");
+                return pending->load() == 0;
+            }
+#endif
             void initSPDK(int numberOfThreads, ExtraDynamicSearcher<ValueType>* extraIndex) 
             {
                 m_abort.SetAbort(false);
@@ -113,19 +149,35 @@ namespace SPTAG::SPANN {
                     m_threads.emplace_back([this, extraIndex] {
                         extraIndex->Initialize();
                         Job *j;
+#ifdef SPFRESH_SPACEV_STRICT
+                        while (experimentNext(j))
+#else
                         while (get(j))
+#endif
                         {
                             try 
                             {
+#ifndef SPFRESH_SPACEV_STRICT
                                 currentJobs++;
+#endif
                                 j->exec(&m_abort);
                                 currentJobs--;
                             }
                             catch (std::exception& e) {
                                 LOG(Helper::LogLevel::LL_Error, "ThreadPool: exception in %s %s\n", typeid(*j).name(), e.what());
+#ifdef SPFRESH_SPACEV_STRICT
+                                ++failedJobs;
+                                --currentJobs;
+#endif
                             }
+#ifdef SPFRESH_SPACEV_STRICT
+                            catch (...) { ++failedJobs; --currentJobs; }
+#endif
                             
                             delete j;
+#ifdef SPFRESH_SPACEV_STRICT
+                            --(*pending);
+#endif
                         }
                         extraIndex->ExitBlockController();
                     });
@@ -1105,6 +1157,9 @@ namespace SPTAG::SPANN {
                 m_splitThreadPool = std::make_shared<SPDKThreadPool>();
                 m_splitThreadPool->initSPDK(m_opt->m_appendThreadNum, this);
                 m_reassignThreadPool = std::make_shared<SPDKThreadPool>();
+#ifdef SPFRESH_SPACEV_STRICT
+                m_reassignThreadPool->pending = m_splitThreadPool->pending;
+#endif
                 m_reassignThreadPool->initSPDK(m_opt->m_reassignThreadNum, this);
                 LOG(Helper::LogLevel::LL_Info, "SPFresh: finish initialization\n");
             }
@@ -1137,7 +1192,12 @@ namespace SPTAG::SPANN {
 
             std::vector<std::string> postingLists;
 
+#ifdef SPFRESH_SPACEV_STRICT
+            // This experiment deliberately measures uncapped native searches.
+            const auto remainLimit = std::chrono::microseconds::max();
+#else
             std::chrono::microseconds remainLimit = m_hardLatencyLimit - std::chrono::microseconds((int)p_stats->m_totalLatency);
+#endif
 
             auto readStart = std::chrono::high_resolution_clock::now();
             db->MultiGet(p_exWorkSpace->m_postingIDs, &postingLists, remainLimit);
@@ -1548,7 +1608,15 @@ namespace SPTAG::SPANN {
             }
         }
 
-        bool AllFinished() { return m_splitThreadPool->allClear() && m_reassignThreadPool->allClear(); }
+        bool AllFinished() {
+#ifdef SPFRESH_SPACEV_STRICT
+            const bool split = m_splitThreadPool->experimentFinished();
+            const bool reassign = m_reassignThreadPool->experimentFinished();
+            return split && reassign;
+#else
+            return m_splitThreadPool->allClear() && m_reassignThreadPool->allClear();
+#endif
+        }
         void ForceCompaction() override { db->ForceCompaction(); }
         void GetDBStats() override { 
             db->GetStat();

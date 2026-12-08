@@ -7,6 +7,10 @@ cmake_minimum_required (VERSION 3.12)
 
 project (SPTAGLib)
 
+option(SPFRESH_SPACEV_EXPERIMENT "Build isolated SpaceV replacement experiment adapter" OFF)
+set(SPFRESH_SPACEV_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../benchmark/experiments"
+    CACHE PATH "Directory containing the SpaceV adapter and shared runner")
+
 function(CXX_COMPILER_DUMPVERSION _OUTPUT_VERSION)
   exec_program(${CMAKE_CXX_COMPILER}
     ARGS ${CMAKE_CXX_COMPILER_ARG1} -dumpversion
@@ -85,6 +89,10 @@ if (WIN32)
 
     set (LIBRARY_OUTPUT_PATH ${CMAKE_BINARY_DIR}/${CMAKE_CFG_INTDIR})
     set (EXECUTABLE_OUTPUT_PATH ${CMAKE_BINARY_DIR}/${CMAKE_CFG_INTDIR})
+elseif(SPFRESH_SPACEV_EXPERIMENT)
+    # An experimental build must never overwrite an active baseline's Release/.
+    set(LIBRARY_OUTPUT_PATH "${CMAKE_BINARY_DIR}/lib")
+    set(EXECUTABLE_OUTPUT_PATH "${CMAKE_BINARY_DIR}/bin")
 else()
     set (LIBRARY_OUTPUT_PATH "${PROJECT_SOURCE_DIR}/${CMAKE_BUILD_TYPE}/")
     set (EXECUTABLE_OUTPUT_PATH "${PROJECT_SOURCE_DIR}/${CMAKE_BUILD_TYPE}/")

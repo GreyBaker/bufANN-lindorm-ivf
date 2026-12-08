@@ -129,6 +129,15 @@ target_compile_definitions(ssdserving PRIVATE _exe)
 target_compile_definitions(spfresh PRIVATE _exe)
 target_compile_definitions(usefultool PRIVATE _exe)
 
+if(SPFRESH_SPACEV_EXPERIMENT)
+    target_compile_definitions(SPTAGLibStatic PRIVATE SPFRESH_SPACEV_STRICT=1)
+    add_executable(spfresh_spacev "${SPFRESH_SPACEV_COMMON_DIR}/spfresh_spacev.cpp")
+    target_compile_definitions(spfresh_spacev PRIVATE SPFRESH_SPACEV_STRICT=1)
+    target_include_directories(spfresh_spacev PRIVATE "${SPFRESH_SPACEV_COMMON_DIR}")
+    set_target_properties(spfresh_spacev PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+    target_link_libraries(spfresh_spacev SPTAGLibStatic ${Boost_LIBRARIES} ${RocksDB_LIBRARIES})
+endif()
+
 # for Test
 add_library(ssdservingLib ${SSD_SERVING_HDR_FILES} ${SSD_SERVING_FILES})
 target_link_libraries(ssdservingLib SPTAGLibStatic ${Boost_LIBRARIES})

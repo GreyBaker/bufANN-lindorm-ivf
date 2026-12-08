@@ -18,6 +18,11 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/tools.cmake)
 
 if(IVF_BUILD_CONTRACT_TESTS)
     enable_testing()
+    add_executable(spacev_protocol_tests spacev_protocol_tests.cpp)
+    target_link_libraries(spacev_protocol_tests PRIVATE Threads::Threads ivf_numeric_policy)
+    add_test(NAME spacev_shared_protocol COMMAND spacev_protocol_tests
+             "${CMAKE_CURRENT_BINARY_DIR}/spacev_protocol_fixtures")
+    set_tests_properties(spacev_shared_protocol PROPERTIES TIMEOUT 30)
     add_executable(ivf_artifact_tests ivf_artifact_tests.cpp)
     target_link_libraries(ivf_artifact_tests PRIVATE ivf_contracts)
     add_test(NAME ivf_artifact_utilities COMMAND ivf_artifact_tests
