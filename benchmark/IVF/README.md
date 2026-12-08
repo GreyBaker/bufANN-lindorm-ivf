@@ -8,7 +8,7 @@ workloads on Linux/WSL. Run the commands below from the repository root.
 **Choose a workflow:** [full-scale SIFT setup](#quickstart-sift),
 [fixed query sweep](#4-configure-and-run-the-query-sweep),
 [preparation reuse](#preparation-reuse-and-retained-evidence),
-[held-out application-warm experiment](heldout_warm.md), or
+[held-out application-warm experiment](../../docs/heldout_warm.md), or
 [recall diagnostics](#investigating-the-approximately-99559-recall-ceiling).
 The numbered sections immediately below describe the lower-level scripts for
 custom datasets and ablations; the quickstart supplies its own fixed preset.

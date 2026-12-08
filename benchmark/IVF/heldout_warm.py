@@ -29,13 +29,13 @@ def parser():
     p.add_argument("--query-threads", type=positive, default=8)
     p.add_argument("--buffer-frames", type=positive, default=262144)
     p.add_argument("--memory-budget-gb", type=finite, default=96)
-    p.add_argument("--repeats", type=positive, default=3)
+    p.add_argument("--repeats", type=positive, default=1,
+                   help="Trials per probe/warmup condition (default: 1)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--timeout-s", type=finite, default=1800)
     p.add_argument("--cpus", help="Optional comma-separated CPU IDs, e.g. 0,1,2,3")
     p.add_argument("--drop-caches", action="store_true",
                    help="Linux: sync/drop_caches=3 before EACH process, including warm runs; requires sudo -n.")
-    p.add_argument("--scope", required=True, help="Machine/drive label, e.g. r650_nvme")
     p.add_argument("--output", type=Path, required=True, help="New evidence directory; never overwritten.")
     return p
 
@@ -149,7 +149,7 @@ def run_sweep(args):
         require(record["warmup_time_s"] > 0 if count else record["warmup_time_s"] == 0,
                 "Warmup timing does not match the requested condition")
         records.append({
-            "scope": args.scope, **trial,
+            **trial,
             "cache_policy": "evict_before_process" if args.drop_caches else "uncontrolled",
             "qps": record["query_qps"], "recall_at_10": record["recall"] / 100,
             "p99_us": record["query_lat_p99_us"],
@@ -165,7 +165,7 @@ def run_sweep(args):
             writer = csv.DictWriter(stream, fieldnames=list(records[0]))
             writer.writeheader()
             writer.writerows(records)
-        print(f"{args.scope}: nprobe={probe}, warmup={count}, "
+        print(f"nprobe={probe}, warmup={count}, "
               f"repeat={trial['repeat']}, QPS={record['query_qps']:.2f}", flush=True)
     return records
 
