@@ -1,6 +1,7 @@
 """Tiny Python-only orchestration tests: no ANN build, GT job or cache eviction."""
 
 import copy
+import csv
 import io
 from pathlib import Path
 import struct
@@ -110,6 +111,90 @@ class OrchestrationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SP failed"):
                 driver.run_all(Path("unused"), config)
             pq.assert_not_called()
+
+    def test_both_spfresh_variants_finish_before_pq_and_ivf(self):
+        config = {"profile": {"spfresh": {"irns": [32, 128]}, "ivf": {"grids": {"400000": [64]}}}}
+        events = []
+        original = {"engine": "spfresh", "index": "original", "exclude_head": True}
+        def build_sp(root, config, shared, exclude_head=True, head_build=None):
+            if not exclude_head:
+                self.assertIs(head_build, original)
+            events.append(("build-spfresh", exclude_head))
+            return original if exclude_head else {
+                "engine": "spfresh", "index": "including-head", "exclude_head": False}
+        def run(root, config, shared, build, grid, cleanup):
+            events.append(("run", build["engine"], build.get("exclude_head")))
+        with mock.patch.object(driver, "prepare", return_value={}), \
+                mock.patch.object(driver, "build_spfresh", side_effect=build_sp), \
+                mock.patch.object(driver, "run_engine", side_effect=run), \
+                mock.patch.object(driver, "build_pq", side_effect=lambda *args: events.append(("pq",))), \
+                mock.patch.object(driver, "build_ivf", side_effect=lambda *args: (
+                    events.append(("build-ivf",)) or {"engine": "ivf", "nlist": 400000})):
+            driver.run_all(Path("unused"), config)
+        self.assertEqual(events, [("build-spfresh", True), ("run", "spfresh", True),
+                                  ("build-spfresh", False), ("run", "spfresh", False),
+                                  ("pq",), ("build-ivf",), ("run", "ivf", None)])
+        events.clear()
+        with mock.patch.object(driver, "prepare", return_value={}), \
+                mock.patch.object(driver, "build_spfresh", side_effect=build_sp), \
+                mock.patch.object(driver, "run_engine", side_effect=[None, ValueError("false variant failed")]), \
+                mock.patch.object(driver, "build_pq") as pq:
+            with self.assertRaisesRegex(ValueError, "false variant failed"):
+                driver.run_all(Path("unused"), config)
+            pq.assert_not_called()
+
+    def test_spfresh_variants_have_independent_trials_reports_and_result_identity(self):
+        for table3 in (False, True):
+            with self.subTest(table3=table3), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                config = {"profile": driver.read_json(driver.PRESET), "table3_workers": table3,
+                          "tools": {"spfresh_spacev": "unused"}}
+                shared = {name: {"path": str(root)} for name in ("inputs", "queries", "trace")}
+                (root / "schedule.tsv").write_text('"insert" "delete"\n' * 50)
+                true_build = {"engine": "spfresh", "index": "original"}
+                false_build = {"engine": "spfresh", "index": "including-head", "exclude_head": False}
+                before = copy.deepcopy(config)
+                def collect(native, mode, cohort, shared, config, metadata):
+                    return [metadata]
+                with mock.patch.object(driver, "copy_spfresh", side_effect=lambda source, dest: dest) as copies, \
+                        mock.patch.object(driver, "run_process") as process, \
+                        mock.patch.object(driver, "collect_native", side_effect=collect):
+                    for build in (true_build, false_build):
+                        driver.run_engine(root, config, shared, build, [32, 128], False)
+                    for build in (true_build, false_build):
+                        driver.run_engine(root, config, shared, build, [32, 128], False)
+                self.assertEqual(process.call_count, 8)  # Two efforts x two phases x two variants.
+                self.assertEqual([call.args[0] for call in copies.call_args_list],
+                                 ["original"] * 4 + ["including-head"] * 4)
+                groups = [driver.trial_group(config, build) for build in (true_build, false_build)]
+                self.assertNotEqual(*groups)
+                for group, exclude_head in zip(groups, (True, False)):
+                    self.assertEqual(driver.read_json(root / f"tasks/{group}/selection.json")["selected"],
+                                     [{"effort": 32}, {"effort": 128}])
+                    rows = [driver.read_json(path)["rows"][0]
+                            for path in (root / "tasks").glob(f"{group}-*/done.json")]
+                    # A default true-group prefix also matches false-group names.
+                    rows = [row for row in rows if row["exclude_head"] == exclude_head]
+                    self.assertEqual(len(rows), 4)
+                    self.assertTrue(all(row["configuration_id"].startswith(group + "-") for row in rows))
+                self.assertEqual(config, before)
+
+    def test_export_labels_legacy_spfresh_rows_true_without_rewriting_markers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            legacy = {"rows": [{"engine": "spfresh", "effort": 32}]}
+            driver.task(root, "spfresh-32-tuning-0", lambda _: legacy)
+            driver.task(root, "spfresh-excludehead-false-32-tuning-0",
+                        lambda _: {"rows": [{"engine": "spfresh", "effort": 32, "exclude_head": False}]})
+            driver.task(root, "ivf-400000-64-tuning-0",
+                        lambda _: {"rows": [{"engine": "ivf", "effort": 64}]})
+            driver.export_results(root)
+            with (root / "results.csv").open(newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(sorted(row["exclude_head"] for row in rows if row["engine"] == "spfresh"),
+                             ["False", "True"])
+            self.assertEqual(next(row for row in rows if row["engine"] == "ivf")["exclude_head"], "")
+            self.assertEqual(driver.read_json(root / "tasks/spfresh-32-tuning-0/done.json"), legacy)
 
     def test_selection_is_fastest_measured_and_deduplicated(self):
         points = [{"effort": effort, "rows": [{"recall_at_10": recall, "query_qps": qps}]}
@@ -392,6 +477,7 @@ class OrchestrationTests(unittest.TestCase):
                 ini.read(index / "build.ini")
                 for section in ("SelectHead", "BuildHead", "BuildSSDIndex"):
                     self.assertEqual(ini[section]["NumberOfThreads"], "64")
+                self.assertEqual(ini["BuildSSDIndex"]["ExcludeHead"], "true")
                 (index / "head_index").mkdir()
                 (index / "head_index/indexloader.ini").write_text("[Index]\nValueType=Int8\n")
                 (index / "SsdInfoFile").write_bytes(struct.pack("<II", 42, 1))
@@ -402,6 +488,54 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(result["posting_info_columns"], 1)
             self.assertEqual(result["target_head_ratio"], .1)
             self.assertEqual(result["build_threads"], 64)
+            self.assertIs(result["exclude_head"], True)
+
+    def test_false_build_reuses_legacy_true_head_but_not_postings_or_build_task(self):
+        config = {"profile": {"resources": {}}, "tools": {"ssdserving": "unused"}}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            original = root / "original"
+            (original / "head_index").mkdir(parents=True)
+            (original / "head_index/indexloader.ini").write_text(
+                f"[Index]\nValueType=Int8\nIndexDirectory={original}/head_index\n")
+            (original / "head_index/graph.bin").write_bytes(b"same routing graph")
+            (original / "KVDatabase").mkdir()
+            (original / "KVDatabase/original").write_text("do not copy or change")
+            (original / "SPTAGHeadVectorIDs.bin").write_bytes(b"retain true mapping")
+            legacy = {"engine": "spfresh", "index": str(original)}
+            driver.task(root, "spfresh-build", lambda _: legacy)
+            shared = {"inputs": {"path": str(root)}}
+            def build(command, attempt, config, **kwargs):
+                index = attempt / "index"
+                ini = driver.ini_config()
+                ini.read(index / "build.ini")
+                self.assertEqual(ini["BuildSSDIndex"]["ExcludeHead"], "false")
+                self.assertEqual(ini["SelectHead"]["isExecute"], "false")
+                self.assertEqual(ini["BuildHead"]["isExecute"], "false")
+                self.assertEqual(ini["BuildSSDIndex"]["NumberOfThreads"], "64")
+                self.assertEqual((index / "head_index/graph.bin").read_bytes(), b"same routing graph")
+                self.assertNotIn(str(original), (index / "head_index/indexloader.ini").read_text())
+                self.assertFalse((index / "KVDatabase").exists())
+                self.assertFalse((index / "SPTAGHeadVectorIDs.bin").exists())
+                (index / "SsdInfoFile").write_bytes(struct.pack("<II", 42, 1))
+            with mock.patch.object(driver, "build_allocation", return_value=([], 64)), \
+                    mock.patch.object(driver, "run_process", side_effect=build) as process:
+                true_build = driver.build_spfresh(root, config, shared)
+                self.assertIs(true_build["exclude_head"], True)
+                false_build = driver.build_spfresh(root, config, shared, exclude_head=False,
+                                                   head_build=true_build)
+                self.assertEqual(driver.build_spfresh(root, config, shared, exclude_head=False,
+                                                      head_build=true_build), false_build)
+            process.assert_called_once()
+            self.assertIs(false_build["exclude_head"], False)
+            self.assertEqual(false_build["head_index_from"], str(original))
+            self.assertEqual(driver.read_json(root / "tasks/spfresh-build/done.json"), legacy)
+            self.assertTrue((root / "tasks/spfresh-build-excludehead-false/done.json").exists())
+            loader = driver.ini_config()
+            loader.read(Path(false_build["index"]) / "indexloader.ini")
+            self.assertEqual(loader["BuildSSDIndex"]["ExcludeHead"], "false")
+            self.assertEqual((original / "SPTAGHeadVectorIDs.bin").read_bytes(), b"retain true mapping")
+            self.assertEqual((original / "KVDatabase/original").read_text(), "do not copy or change")
 
     def test_ivf_build_uses_nproc_and_its_own_affinity_including_old_roots(self):
         for cpus in (None, "0-63"):

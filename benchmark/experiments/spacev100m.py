@@ -392,7 +392,7 @@ def write_ini(path, config):
         config.write(stream, space_around_delimiters=False)
 
 
-def spfresh_build_ini(index, base, threads):
+def spfresh_build_ini(index, base, threads, exclude_head=True):
     config = ini_config()
     threads = str(threads)
     config.read_dict({
@@ -413,7 +413,7 @@ def spfresh_build_ini(index, base, threads):
                           "ReplicaCount": "8", "PostingPageLimit": "4", "NumberOfThreads": threads,
                           "MaxCheck": "4096", "TmpDir": str(index / "tmp"), "UseKV": "true",
                           "SsdInfoFile": str(index / "SsdInfoFile"), "SSDIndex": "SPTAGFullList.bin",
-                          "LogFile": str(index / "ssd_build.log"), "ExcludeHead": "true",
+                           "LogFile": str(index / "ssd_build.log"), "ExcludeHead": str(exclude_head).lower(),
                           "KVPath": str(index / "KVDatabase")},
         "SearchSSDIndex": {"isExecute": "false"}})
     return config
@@ -442,15 +442,25 @@ def copy_spfresh(source, destination):
     return destination
 
 
-def build_spfresh(root, config, shared):
+def build_spfresh(root, config, shared, exclude_head=True, head_build=None):
     def operation(attempt):
         affinity, threads = build_allocation(config)
         index = attempt / "index"
         index.mkdir()
         (index / "tmp").mkdir()
         ini = index / "build.ini"
-        write_ini(ini, spfresh_build_ini(index, Path(shared["inputs"]["path"]) / "base.bin",
-                                        threads))
+        settings = spfresh_build_ini(index, Path(shared["inputs"]["path"]) / "base.bin",
+                                     threads, exclude_head)
+        if head_build is not None:
+            # Use the exact same immutable routing graph, but build independent
+            # postings: ExcludeHead changes which source rows go into the SSD.
+            source = Path(head_build["index"])
+            shutil.copytree(source / "head_index", index / "head_index")
+            for path in (index / "head_index").rglob("*.ini"):
+                path.write_text(path.read_text().replace(str(source), str(index)))
+            settings["SelectHead"]["isExecute"] = "false"
+            settings["BuildHead"]["isExecute"] = "false"
+        write_ini(ini, settings)
         run_process(affinity + [config["tools"]["ssdserving"], ini], attempt, config,
                     worker_threads=threads)
         merge_spfresh_loader(ini, index / "head_index/indexloader.ini", index / "indexloader.ini")
@@ -458,8 +468,14 @@ def build_spfresh(root, config, shared):
             postings, columns = struct.unpack("<II", stream.read(8))
         return {"index": str(index), "engine": "spfresh", "actual_postings": postings,
                 "posting_info_columns": columns, "target_head_ratio": .1,
-                "build_threads": threads}
-    return task(root, "spfresh-build", operation)
+                "build_threads": threads, "exclude_head": exclude_head,
+                "head_index_from": head_build["index"] if head_build is not None else None}
+    name = "spfresh-build" if exclude_head else "spfresh-build-excludehead-false"
+    result = task(root, name, operation)
+    # Older completed builds were always ExcludeHead=true. Preserve their
+    # marker/artifacts while exposing that identity to new trial dispatch.
+    require(result.get("exclude_head", True) == exclude_head, "SPFresh build ExcludeHead mismatch")
+    return {**result, "exclude_head": exclude_head}
 
 
 def ivf_build_settings(nlist, threads):
@@ -575,6 +591,8 @@ def update_workers(config, engine):
 def trial_group(config, build):
     engine = build["engine"]
     group = "spfresh" if engine == "spfresh" else f"ivf-{build['nlist']}"
+    if engine == "spfresh" and not build.get("exclude_head", True):
+        group += "-excludehead-false"
     workers = query_workers(config)
     if workers != 2:
         group += f"-{workers}search"
@@ -629,6 +647,7 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
             "engine": engine, "nlist": build.get("nlist"), "effort": effort,
             "actual_postings": build.get("actual_postings"),
             "target_head_ratio": build.get("target_head_ratio"),
+            "exclude_head": build.get("exclude_head", True) if engine == "spfresh" else None,
             "query_threads": workers,
             **pools, "mutation_threads": foreground, "update_threads": sum(pools.values()),
             "worker_profile": "table3" if config.get("table3_workers") else "matched-default",
@@ -696,6 +715,8 @@ def run_all(root, config, cleanup=False):
     config = effective
     sp = build_spfresh(root, config, shared)
     run_engine(root, config, shared, sp, config["profile"]["spfresh"]["irns"], cleanup)
+    sp_including_head = build_spfresh(root, config, shared, exclude_head=False, head_build=sp)
+    run_engine(root, config, shared, sp_including_head, config["profile"]["spfresh"]["irns"], cleanup)
     pq = build_pq(root, config, shared)
     for nlist, grid in config["profile"]["ivf"]["grids"].items():
         build = build_ivf(root, config, shared, pq, int(nlist))
@@ -706,6 +727,9 @@ def export_results(root):
     rows = []
     for done in sorted((Path(root) / "tasks").glob("*/done.json")):
         rows.extend(read_json(done).get("rows", []))
+    for row in rows:
+        if row.get("engine") == "spfresh":
+            row.setdefault("exclude_head", True)  # All pre-split SPFresh trials used true.
     for failure in sorted((Path(root) / "tasks").glob("*/attempt-*/failure.json")):
         rows.append({"phase": failure.parent.parent.name, "failure": read_json(failure)["error"],
                      "artifacts": str(failure.parent)})
