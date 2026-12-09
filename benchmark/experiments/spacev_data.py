@@ -78,14 +78,20 @@ def sample_blocks(rng, start, size, count, batch_rows):
         yield from sample_blocks(rng, start + left, size - left, count - nleft, batch_rows)
 
 
-def materialize_pools(source_path, output, base_count, candidate_count, seed,
-                      batch_rows=1_000_000):
-    """Uniform disjoint labeled samples, in source order, with sequential I/O.
+POOL_ORDERS = ("uniform", "sequential")
 
-    Hypergeometric allocation to source blocks is an exact uniform sample without
-    replacement. A second hypergeometric split assigns the base/candidate labels.
+
+def materialize_pools(source_path, output, base_count, candidate_count, seed,
+                      batch_rows=1_000_000, order="uniform"):
+    """Disjoint base/candidate pools, written in source order with sequential I/O.
+
+    order="uniform": hypergeometric allocation to source blocks is an exact uniform
+    sample without replacement; a second hypergeometric split assigns the labels.
+    order="sequential": the base is source rows [0, base_count) and the candidates
+    are the next candidate_count rows, both in file order; seed is unused.
     Memory is O(batch_rows * dimension), not O(source row count).
     """
+    require(order in POOL_ORDERS, f"unknown pool order: {order}")
     output = Path(output)
     output.mkdir()
     source = matrix(source_path)
@@ -93,6 +99,8 @@ def materialize_pools(source_path, output, base_count, candidate_count, seed,
     total = base_count + candidate_count
     require(0 < total <= rows <= 1_999_999_998, "insufficient/oversized SPACEV source")
     require(base_count > 0 and candidate_count > 0, "empty pool")
+    if order == "sequential":
+        return _materialize_prefix(source, output, base_count, candidate_count, batch_rows)
     rng = np.random.default_rng(seed)
     base_map = np.lib.format.open_memmap(output / "base-source-rows.npy", mode="w+",
                                          dtype="<u4", shape=(base_count,))
@@ -138,6 +146,41 @@ def materialize_pools(source_path, output, base_count, candidate_count, seed,
     return record
 
 
+def _materialize_prefix(source, output, base_count, candidate_count, batch_rows):
+    rows, dim = source.shape
+    total = base_count + candidate_count
+    base_map = np.lib.format.open_memmap(output / "base-source-rows.npy", mode="w+",
+                                         dtype="<u4", shape=(base_count,))
+    candidate_map = np.lib.format.open_memmap(output / "candidate-source-rows.npy",
+                                              mode="w+", dtype="<u4",
+                                              shape=(candidate_count,))
+    combined = new_matrix(output / "combined.bin", total, dim)
+    base = new_matrix(output / "base.bin", base_count, dim)
+    for start in range(0, total, batch_rows):
+        stop = min(total, start + batch_rows)
+        block = np.array(source[start:stop])
+        combined[start:stop] = block
+        if start < base_count:
+            end = min(stop, base_count)
+            base[start:end] = block[:end - start]
+            base_map[start:end] = np.arange(start, end, dtype="<u4")
+        if stop > base_count:
+            first = max(start, base_count)
+            candidate_map[first - base_count:stop - base_count] = np.arange(first, stop, dtype="<u4")
+    for value in (base, combined, base_map, candidate_map):
+        value.flush()
+    record = {
+        "algorithm": "source_prefix_in_order_v1", "numpy": np.__version__,
+        "seed": None, "batch_rows": batch_rows,
+        "source_header": [rows, dim], "base_count": base_count,
+        "candidate_count": candidate_count,
+        "base_mapping_sha256": sha256(output / "base-source-rows.npy"),
+        "candidate_mapping_sha256": sha256(output / "candidate-source-rows.npy"),
+    }
+    (output / "identity.json").write_text(json.dumps(record, sort_keys=True) + "\n")
+    return record
+
+
 def materialize_queries(source_path, output, counts, seed):
     output = Path(output)
     output.mkdir()
@@ -166,7 +209,11 @@ def materialize_queries(source_path, output, counts, seed):
     return record
 
 
-def make_trace(output, base_count, candidate_count, per_epoch, epochs, seed):
+def make_trace(output, base_count, candidate_count, per_epoch, epochs, seed,
+               order="uniform"):
+    """Deletes are uniform over live slots. Inserts take candidates in a seeded
+    shuffle (order="uniform") or in source/file order (order="sequential")."""
+    require(order in POOL_ORDERS, f"unknown insert order: {order}")
     output = Path(output)
     output.mkdir()
     require(0 < per_epoch <= base_count and per_epoch * epochs <= candidate_count,
@@ -174,7 +221,8 @@ def make_trace(output, base_count, candidate_count, per_epoch, epochs, seed):
     rng = np.random.default_rng(seed)
     live = np.arange(base_count, dtype="<u4")
     candidates = np.arange(base_count, base_count + candidate_count, dtype="<u4")
-    rng.shuffle(candidates)
+    if order == "uniform":
+        rng.shuffle(candidates)
     np.save(output / "candidate-order.npy", candidates, allow_pickle=False)
     records = [{"epoch": 0, "original_survivors": base_count}]
     with (output / "schedule.tsv").open("x", encoding="utf-8") as schedule:
@@ -193,7 +241,7 @@ def make_trace(output, base_count, candidate_count, per_epoch, epochs, seed):
                 "original_survivors": int(np.count_nonzero(live < base_count)),
                 "insert_sha256": sha256(insert_path), "delete_sha256": sha256(delete_path),
             })
-    record = {"seed": seed, "epochs": epochs, "per_epoch": per_epoch,
+    record = {"seed": seed, "epochs": epochs, "per_epoch": per_epoch, "insert_order": order,
               "base_count": base_count, "candidate_count": candidate_count,
               "schedule_sha256": sha256(output / "schedule.tsv"), "rounds": records}
     (output / "identity.json").write_text(json.dumps(record, sort_keys=True) + "\n")

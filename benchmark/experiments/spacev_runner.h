@@ -37,7 +37,8 @@ struct Args {
         const std::set<std::string> allowed{"--mode","--index","--source","--query","--end-query",
             "--schedule","--barriers","--base-count","--effort","--output","--query-threads",
             "--mutation-threads","--insert-threads","--delete-threads",
-            "--append-threads","--reassign-threads","--budget-gb","--buffer-frames"};
+            "--append-threads","--reassign-threads","--budget-gb","--buffer-frames",
+            "--update-rate","--progress-s","--posting-pages"};
         for (int i = 1; i < argc; i += 2)
             check(allowed.count(argv[i]) &&
                   values.emplace(argv[i], argv[i + 1]).second, "Duplicate/invalid argument");
@@ -245,6 +246,11 @@ void run(Engine& engine, const Args& args) {
     check(base_value > 0 && base_value < source.rows, "Invalid base population");
     uint32_t base = uint32_t(base_value);
     check(base > 0 && base < source.rows && engine.live_count() == base, "Initial population mismatch");
+    // Replacements per second, applied to inserts and deletes alike; 0 = unthrottled.
+    const double update_rate = std::stod(args.get("update-rate", "0"));
+    check(std::isfinite(update_rate) && update_rate >= 0, "Invalid --update-rate");
+    const auto progress_s = args.number("progress-s", 60);  // 0 disables progress lines
+    check(progress_s <= 3600, "Invalid --progress-s");
     if (mode == "static") {
         cold_gate(); batch(engine, queries, query_threads, 0, "static", output, events);
     } else {
@@ -297,7 +303,12 @@ void run(Engine& engine, const Args& args) {
             std::vector<std::thread> workers;
             std::vector<Latencies> stats;
             for (size_t w = 0; w < query_threads; ++w) stats.emplace_back(epoch * 257 + w);
-            Clock::time_point mutation_end;
+            Clock::time_point mutation_end, begin;
+            // Progress phase: 0 updating, 1 finishing the admitted query batch, 2 settling.
+            std::atomic<int> phase{0};
+            std::atomic<int64_t> max_lag_us{0};
+            std::atomic<size_t> done_insert{0}, done_delete{0};
+            std::atomic<double> foreground_s{0};
             auto fail = [&] {
                 std::lock_guard lock(errors); if (!error) error = std::current_exception(); stop = true;
             };
@@ -308,14 +319,29 @@ void run(Engine& engine, const Args& args) {
                     auto& cursor = inserting ? next_insert : next_delete;
                     while (!stop) {
                         auto i = cursor.fetch_add(1); if (i >= inserts.size()) break;
+                        if (update_rate > 0) {
+                            // Operation i of each kind is due at begin + i / rate.
+                            auto due = begin + std::chrono::duration_cast<Clock::duration>(
+                                std::chrono::duration<double>(double(i + 1) / update_rate));
+                            auto now = Clock::now();
+                            if (now < due) std::this_thread::sleep_until(due);
+                            else {
+                                auto lag = int64_t(std::chrono::duration<double, std::micro>(now - due).count());
+                                auto seen = max_lag_us.load();
+                                while (lag > seen && !max_lag_us.compare_exchange_weak(seen, lag)) {}
+                            }
+                        }
                         if (inserting) engine.insert(inserts[i], coordinates.data() + uint64_t(i) * source.dim);
                         else engine.erase(deletes[i]);
+                        (inserting ? done_insert : done_delete).fetch_add(1);
                     }
                     engine.thread_exit();
                 } catch (...) { fail(); }
                 if (mutation_workers.fetch_sub(1) == 1) {
                     std::lock_guard lock(admission);
                     mutation_end = Clock::now();
+                    foreground_s = std::chrono::duration<double>(mutation_end - begin).count();
+                    phase = 1;
                     query_end = ((next_query + queries.s.rows - 1) / queries.s.rows) * queries.s.rows;
                 }
             };
@@ -342,13 +368,48 @@ void run(Engine& engine, const Args& args) {
                 for (size_t w = 0; w < delete_threads; ++w) workers.emplace_back(mutate, false);
                 for (size_t w = 0; w < query_threads; ++w) workers.emplace_back(search, w);
             } catch (...) { stop = true; gate.release(); for (auto& t : workers) t.join(); throw; }
-            auto begin = Clock::now(); gate.release();
+            begin = Clock::now(); gate.release();
+            std::atomic<bool> reporting{true};
+            auto progress = [&](const char* label) {
+                static const char* names[] = {"updating", "query-drain", "settling"};
+                auto t = elapsed(begin);
+                auto done_i = done_insert.load(), done_d = done_delete.load();
+                // Completed operations; the rate covers only the update window.
+                auto window = phase.load() == 0 ? t : foreground_s.load();
+                std::ostringstream line;
+                line << std::fixed << std::setprecision(1) << "SPACEV_PROGRESS epoch=" << epoch << "/"
+                     << schedule.size() << " phase=" << (label ? label : names[phase.load()])
+                     << " elapsed_s=" << t << " inserts=" << done_i << " deletes=" << done_d
+                     << " of=" << inserts.size() << " rate=" << done_i / std::max(window, 1e-9);
+                if (update_rate > 0)
+                    line << " target_rate=" << update_rate << " max_lag_s=" << max_lag_us.load() / 1e6;
+                std::cout << line.str() << std::endl;
+            };
+            std::thread reporter;
+            try {
+                if (progress_s > 0) reporter = std::thread([&] {
+                    for (uint64_t tick = 1;; ++tick) {
+                        auto due = begin + std::chrono::seconds(progress_s * tick);
+                        while (reporting && Clock::now() < due)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        if (!reporting) break;
+                        progress(nullptr);
+                    }
+                });
+            } catch (...) { stop = true; for (auto& t : workers) t.join(); throw; }
+            struct ReporterGuard {
+                std::atomic<bool>& flag; std::thread& thread;
+                ~ReporterGuard() { flag = false; if (thread.joinable()) thread.join(); }
+            } reporter_guard{reporting, reporter};
             for (auto& t : workers) t.join();
             auto wall = elapsed(begin);
             if (error) std::rethrow_exception(error);
             double foreground = std::chrono::duration<double>(mutation_end - begin).count();
             check(foreground > 0 && wall >= foreground, "Invalid mutation/query window");
+            phase = 2;
             auto settled = engine.settle();
+            reporting = false; if (reporter.joinable()) reporter.join();
+            if (progress_s > 0) progress("settled");
             for (auto id : deletes) live[id] = false;
             for (auto id : inserts) live[id] = inserted[id] = true;
             check(engine.live_count() == base, "Settled live count differs");
@@ -366,7 +427,9 @@ void run(Engine& engine, const Args& args) {
                    << ",\"maintenance_drain_s\":" << settled.first << ",\"writeback_s\":" << settled.second
                    << ",\"foreground_replacement_qps\":" << inserts.size() / foreground
                    << ",\"settled_replacement_qps\":" << inserts.size() / (wall + settled.first + settled.second)
-                   << ",\"cache_policy\":\"cold_start_natural_trajectory\"";
+                   << ",\"cache_policy\":\"cold_start_natural_trajectory\""
+                   << ",\"update_rate_target\":" << update_rate
+                   << ",\"pacing_max_lag_s\":" << max_lag_us.load() / 1e6;
             latency_record(events, output, stem("mixed", epoch), stats);
             events << "}\n"; events.flush(); check(bool(events), "Round record write failed");
             engine.report();

@@ -45,6 +45,10 @@ from spacev_data import (
 
 PRESET = Path(__file__).with_name("spacev100m-preset.json")
 DATASET_URL = "https://bigger-ann.s3.amazonaws.com/spacev-1b"
+# SPTAG/SPFresh often log a failure and keep going (or exit 0), so the exit
+# status alone misses them. Any of these lines fails the process immediately.
+FATAL_LOG_MARKERS = ("Error in Put", "Too many open files", "Failed to load index",
+                     "Selection ID NOT MATCH", "BuildSSDIndex Failed", "Cannot Load SSDIndex")
 
 
 def read_json(path):
@@ -154,6 +158,7 @@ def run_process(command, directory, config, ready=False, blas_threads=1, worker_
     notifications = queue.Queue()
 
     def read_output():
+        flagged = False
         try:
             with (directory / "stdout.log").open("x") as log:
                 for line in process.stdout:
@@ -163,6 +168,11 @@ def run_process(command, directory, config, ready=False, blas_threads=1, worker_
                     sys.stderr.flush()
                     if line.rstrip("\r\n") == "SPACEV_READY":
                         notifications.put(("ready", None))
+                    marker = next((m for m in FATAL_LOG_MARKERS if m in line), None)
+                    if marker and not flagged:
+                        flagged = True
+                        notifications.put(("error", RuntimeError(
+                            f"process log reported '{marker}': {line.strip()[:300]}")))
             notifications.put(("eof", None))
         except BaseException as error:
             notifications.put(("error", error))
@@ -291,6 +301,8 @@ def prepare(root, config):
     profile = config["profile"]
     dataset, workload = profile["dataset"], profile["workload"]
     shared = {}
+    # Older roots have no "order" and keep the uniform random pools and inserts.
+    order = dataset.get("order", "uniform")
     prior = Path(config["inputs_from"]) if config.get("inputs_from") else None
     old = read_json(prior / "experiment.json") if prior else None
     for name in ("inputs", "queries", "trace"):
@@ -303,13 +315,14 @@ def prepare(root, config):
             if name == "inputs":
                 identity = materialize_pools(config["source"], output, dataset["base_count"],
                                              dataset["candidate_count"], dataset["sample_seed"],
-                                             dataset["batch_rows"])
+                                             dataset["batch_rows"], order)
             elif name == "queries":
                 identity = materialize_queries(config["queries"], output, dataset["query_counts"],
                                                dataset["query_seed"])
             else:
                 identity = make_trace(output, dataset["base_count"], dataset["candidate_count"],
-                                      workload["per_epoch"], workload["epochs"], workload["trace_seed"])
+                                      workload["per_epoch"], workload["epochs"], workload["trace_seed"],
+                                      order)
             return {"path": str(output), "identity": identity}
         shared[name] = task(root, name, operation)
 
@@ -392,7 +405,7 @@ def write_ini(path, config):
         config.write(stream, space_around_delimiters=False)
 
 
-def spfresh_build_ini(index, base, threads, exclude_head=True):
+def spfresh_build_ini(index, base, threads, exclude_head=True, posting_pages=4):
     config = ini_config()
     threads = str(threads)
     config.read_dict({
@@ -410,7 +423,8 @@ def spfresh_build_ini(index, base, threads, exclude_head=True):
                       "TPTLeafSize": "2000", "MaxCheck": "16324", "MaxCheckForRefineGraph": "16324",
                       "RefineIterations": "3", "NumberOfThreads": threads},
         "BuildSSDIndex": {"isExecute": "true", "BuildSsdIndex": "true", "InternalResultNum": "64",
-                          "ReplicaCount": "8", "PostingPageLimit": "4", "NumberOfThreads": threads,
+                          "ReplicaCount": "8", "PostingPageLimit": str(posting_pages),
+                          "UseDirectIO": "false", "NumberOfThreads": threads,
                           "MaxCheck": "4096", "TmpDir": str(index / "tmp"), "UseKV": "true",
                           "SsdInfoFile": str(index / "SsdInfoFile"), "SSDIndex": "SPTAGFullList.bin",
                            "LogFile": str(index / "ssd_build.log"), "ExcludeHead": str(exclude_head).lower(),
@@ -434,8 +448,11 @@ def merge_spfresh_loader(build_ini, head_loader, output):
 
 def copy_spfresh(source, destination):
     source, destination = Path(source), Path(destination)
-    shutil.copytree(source, destination, copy_function=shutil.copyfile,
-                    ignore=shutil.ignore_patterns(".spacev-trial"))
+        # Copy-on-write where the filesystem supports it, otherwise a normal copy.
+    # -L dereferences like copytree; a copied .spacev-trial marker is overwritten below.
+    copied = subprocess.run(["cp", "-R", "-L", "--reflink=auto", f"{source}/.", str(destination)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    require(copied.returncode == 0, f"SPFresh trial copy failed: {copied.stderr.strip()[:500]}")
     for path in destination.rglob("*.ini"):
         path.write_text(path.read_text().replace(str(source), str(destination)))
     (destination / ".spacev-trial").write_text(str(destination.parent.resolve()) + "\n")
@@ -449,8 +466,10 @@ def build_spfresh(root, config, shared, exclude_head=True, head_build=None):
         index.mkdir()
         (index / "tmp").mkdir()
         ini = index / "build.ini"
+        # Older roots have no posting_page_limit and keep the original 4 pages.
+        posting_pages = config["profile"]["spfresh"].get("posting_page_limit", 4)
         settings = spfresh_build_ini(index, Path(shared["inputs"]["path"]) / "base.bin",
-                                     threads, exclude_head)
+                                     threads, exclude_head, posting_pages)
         if head_build is not None:
             # Use the exact same immutable routing graph, but build independent
             # postings: ExcludeHead changes which source rows go into the SSD.
@@ -467,6 +486,7 @@ def build_spfresh(root, config, shared, exclude_head=True, head_build=None):
         with (index / "SsdInfoFile").open("rb") as stream:
             postings, columns = struct.unpack("<II", stream.read(8))
         return {"index": str(index), "engine": "spfresh", "actual_postings": postings,
+                "posting_page_limit": posting_pages,
                 "posting_info_columns": columns, "target_head_ratio": .1,
                 "build_threads": threads, "exclude_head": exclude_head,
                 "head_index_from": head_build["index"] if head_build is not None else None}
@@ -620,6 +640,8 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
             index = copy_spfresh(index, attempt / "work-index")
         native = attempt / "native"  # Native creates it; it must not already exist.
         profile = config["profile"]
+        update_rate = float(profile["workload"].get("update_rate", 0))
+        require(update_rate >= 0, "workload.update_rate must be >= 0")
         schedule = Path(shared["trace"]["path"]) / "schedule.tsv"
         if mode == "replay":
             # Keep the saved full trace intact; native execution consumes only
@@ -638,10 +660,16 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
                    "--base-count", 100000000, "--effort", effort, "--output", native,
                    "--query-threads", workers,
                    "--insert-threads", pools["insert_threads"], "--delete-threads", pools["delete_threads"],
-                   "--budget-gb", 90, "--buffer-frames", 262144]
+                   "--budget-gb", 90, "--buffer-frames", 262144,
+                   # Fixed replacement rate for both engines (0 = unthrottled, as in
+                   # older roots) and a progress line every progress_s seconds.
+                   "--update-rate", update_rate,
+                   "--progress-s", profile["resources"].get("progress_s", 60)]
         if engine == "spfresh":
             command.extend(("--append-threads", pools["append_threads"],
-                            "--reassign-threads", pools["reassign_threads"]))
+                            "--reassign-threads", pools["reassign_threads"],
+                            # Runtime split/search limit always equals the build's.
+                            "--posting-pages", build.get("posting_page_limit", 4)))
         run_process(command, attempt, config, ready=True)
         rows = collect_native(native, mode, cohort, shared, config, {
             "engine": engine, "nlist": build.get("nlist"), "effort": effort,
@@ -652,6 +680,8 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
             **pools, "mutation_threads": foreground, "update_threads": sum(pools.values()),
             "worker_profile": "table3" if config.get("table3_workers") else "matched-default",
             "trajectory_epochs": profile["workload"]["epochs"] if mode == "replay" else 0,
+            "update_rate_target": update_rate,
+            "posting_page_limit": build.get("posting_page_limit", 4) if engine == "spfresh" else None,
             "phase": phase, "repeat": repeat, "configuration_id": f"{group}-{effort}{worker_suffix}",
             "artifacts": str(native)})
         write_json(attempt / "metrics.json", rows)

@@ -41,7 +41,7 @@ public:
         };
         set("UseKV", "true");
         set("Update", args.need("mode") == "static" ? "false" : "true");
-        set("UseDirectIO", "false");
+        set("UseDirectIO", "false");  // buffered I/O: the OS page cache serves RocksDB reads
         set("InPlace", "false"); set("DisableReassign", "false");
         auto append_threads = args.number("append-threads", 1);
         auto reassign_threads = args.number("reassign-threads", 1);
@@ -50,7 +50,12 @@ public:
         set("AppendThreadNum", std::to_string(append_threads));
         set("ReassignThreadNum", std::to_string(reassign_threads)); set("ReassignK", "64");
         set("SearchInternalResultNum", args.need("effort"));
-        set("SearchPostingPageLimit", "4"); set("PostingPageLimit", "4");
+        // Must equal the build's PostingPageLimit (the harness passes the build's value),
+        // so search reads whole postings and splits trigger at the built size limit.
+        auto posting_pages = args.number("posting-pages", 4);
+        spacev::check(posting_pages >= 1 && posting_pages <= 64, "Invalid --posting-pages");
+        set("SearchPostingPageLimit", std::to_string(posting_pages));
+        set("PostingPageLimit", std::to_string(posting_pages));
         set("MaxCheck", "16324"); set("ResultNum", "10");
         set("KVPath", (folder / "KVDatabase").string());
         set("SsdInfoFile", (folder / "SsdInfoFile").string());
