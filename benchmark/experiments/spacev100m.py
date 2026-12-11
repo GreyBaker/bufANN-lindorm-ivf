@@ -6,7 +6,7 @@ then prepares the full experiment directly; no pilot or test stage is required.
 Compilation and installation remain operator actions. Run inside the operator's
 resource scope. Successful tasks are reused; failed native attempts are retained
 and retries start from the initial index. See --help for the two commands.
-SPFresh starts at fixed IRNs 32 and 128; run --tune-spfresh opts into grid tuning.
+SPFresh starts at fixed IRN 32; run --tune-spfresh opts into grid tuning.
 
 Downloads use https://bigger-ann.s3.amazonaws.com/spacev-1b/ and resume .partial
 files with curl. Existing final files are reused without hashing/redownloading.
@@ -712,9 +712,8 @@ def select_points(points, targets):
 def run_engine(root, config, shared, build, grid, cleanup):
     group = trial_group(config, build)
     if build["engine"] == "spfresh" and not config.get("tune_spfresh"):
-        # Prior tuning supplies starting settings, not a claim that the new
-        # worker configuration has already met either recall target.
-        selection = {"selected": [{"effort": e} for e in (32, 128)], "source": "fixed-initial"}
+        # Prior tuning supplies a starting setting; validation measures its recall.
+        selection = {"selected": [{"effort": 32}], "source": "fixed-initial"}
     else:
         points = [trial(root, config, shared, build, e, "tuning", cleanup=cleanup) for e in grid]
         selection = select_points(points, config["profile"]["selection"]["targets"])
@@ -797,7 +796,7 @@ def main(argv=None):
     run.add_argument("--table3-workers", action="store_true",
                      help="Table 3 aggregate allocation: 8 search and 7 total update workers per engine")
     run.add_argument("--tune-spfresh", action="store_true",
-                     help="enable SPFresh IRN grid tuning; otherwise use fixed IRNs 32 and 128")
+                     help="enable SPFresh IRN grid tuning; otherwise use fixed IRN 32")
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":

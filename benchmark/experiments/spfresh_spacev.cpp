@@ -48,7 +48,7 @@ public:
         spacev::check(append_threads > 0 && append_threads <= 128 &&
                       reassign_threads > 0 && reassign_threads <= 128, "Invalid SPFresh background workers");
         set("AppendThreadNum", std::to_string(append_threads));
-        set("ReassignThreadNum", std::to_string(reassign_threads)); set("ReassignK", "64");
+        set("ReassignThreadNum", std::to_string(reassign_threads)); set("ReassignK", "16");
         set("SearchInternalResultNum", args.need("effort"));
         // Must equal the build's PostingPageLimit (the harness passes the build's value),
         // so search reads whole postings and splits trigger at the built size limit.

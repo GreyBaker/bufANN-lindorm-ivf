@@ -149,6 +149,7 @@ class OrchestrationTests(unittest.TestCase):
                 root = Path(temporary)
                 config = {"profile": driver.read_json(driver.PRESET), "table3_workers": table3,
                           "tools": {"spfresh_spacev": "unused"}}
+                config["profile"]["selection"]["validation_repeats"] = 1
                 shared = {name: {"path": str(root)} for name in ("inputs", "queries", "trace")}
                 (root / "schedule.tsv").write_text('"insert" "delete"\n' * 50)
                 true_build = {"engine": "spfresh", "index": "original"}
@@ -163,19 +164,19 @@ class OrchestrationTests(unittest.TestCase):
                         driver.run_engine(root, config, shared, build, [32, 128], False)
                     for build in (true_build, false_build):
                         driver.run_engine(root, config, shared, build, [32, 128], False)
-                self.assertEqual(process.call_count, 8)  # Two efforts x two phases x two variants.
+                self.assertEqual(process.call_count, 4)  # Two phases x two variants.
                 self.assertEqual([call.args[0] for call in copies.call_args_list],
-                                 ["original"] * 4 + ["including-head"] * 4)
+                                 ["original"] * 2 + ["including-head"] * 2)
                 groups = [driver.trial_group(config, build) for build in (true_build, false_build)]
                 self.assertNotEqual(*groups)
                 for group, exclude_head in zip(groups, (True, False)):
                     self.assertEqual(driver.read_json(root / f"tasks/{group}/selection.json")["selected"],
-                                     [{"effort": 32}, {"effort": 128}])
+                                      [{"effort": 32}])
                     rows = [driver.read_json(path)["rows"][0]
                             for path in (root / "tasks").glob(f"{group}-*/done.json")]
                     # A default true-group prefix also matches false-group names.
                     rows = [row for row in rows if row["exclude_head"] == exclude_head]
-                    self.assertEqual(len(rows), 4)
+                    self.assertEqual(len(rows), 2)
                     self.assertTrue(all(row["configuration_id"].startswith(group + "-") for row in rows))
                 self.assertEqual(config, before)
 
@@ -294,7 +295,7 @@ class OrchestrationTests(unittest.TestCase):
                 "insert_threads": 6, "delete_threads": 1, "append_threads": 0, "reassign_threads": 0})
             self.assertEqual(driver.read_json(root / "experiment.json"), config)
 
-    def test_spfresh_defaults_to_fixed_irns_without_any_tuning_in_both_worker_modes(self):
+    def test_spfresh_defaults_to_irn_32_without_tuning_in_both_worker_modes(self):
         for table3 in (False, True):
             with self.subTest(table3=table3), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -310,10 +311,9 @@ class OrchestrationTests(unittest.TestCase):
                     driver.run_engine(root, config, {}, build, [48, 64, 96, 192], True)
                 select.assert_not_called()
                 self.assertEqual([(call.args[4], call.args[5]) for call in run.call_args_list],
-                                 [(32, "validation"), (128, "validation"),
-                                  (32, "updates"), (128, "updates")])
+                                 [(32, "updates")])
                 self.assertEqual(driver.read_json(report), {
-                    "selected": [{"effort": 32}, {"effort": 128}], "source": "fixed-initial"})
+                    "selected": [{"effort": 32}], "source": "fixed-initial"})
                 self.assertEqual(config, before)
 
     def test_spfresh_tuning_flag_is_runtime_only_and_off_by_default(self):
