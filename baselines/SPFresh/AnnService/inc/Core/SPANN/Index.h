@@ -159,6 +159,8 @@ namespace SPTAG
         public:
             bool AllFinished() { if (m_options.m_useKV || m_options.m_useSPDK) return m_extraSearcher->AllFinished(); return true; }
 
+            MaintenanceProgress GetMaintenanceProgress() { return m_extraSearcher->GetMaintenanceProgress(); }
+
             void GetDBStat() { 
                 if (m_options.m_useKV || m_options.m_useSPDK) m_extraSearcher->GetDBStats(); 
                 LOG(Helper::LogLevel::LL_Info, "Current Vector Num: %d, Deleted: %d .\n", GetNumSamples(), GetNumDeleted());

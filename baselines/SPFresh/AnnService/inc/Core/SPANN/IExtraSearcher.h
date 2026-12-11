@@ -19,6 +19,13 @@
 namespace SPTAG {
     namespace SPANN {
 
+        struct MaintenanceProgress {
+            uint64_t splitPending = 0;
+            uint64_t splitCompleted = 0;
+            uint64_t reassignPending = 0;
+            uint64_t reassignCompleted = 0;
+        };
+
         struct SearchStats
         {
             SearchStats()
@@ -276,6 +283,7 @@ namespace SPTAG {
             virtual ErrorCode DeleteIndex(SizeType p_id) { return ErrorCode::Undefined; }
 
             virtual bool AllFinished() { return false; }
+            virtual MaintenanceProgress GetMaintenanceProgress() { return {}; }
             virtual void GetDBStats() { return; }
             virtual void GetIndexStats(int finishedInsert, bool cost, bool reset) { return; }
             virtual void ForceCompaction() { return; }

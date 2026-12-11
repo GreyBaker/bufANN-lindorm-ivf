@@ -129,12 +129,20 @@ public:
         settled = true;
         return {spacev::elapsed(begin), 0};
     }
+    void maintenance_progress(std::ostream& line) {
+        const auto progress = index->GetMaintenanceProgress();
+        line << " split_pending=" << progress.splitPending
+             << " reassign_pending=" << progress.reassignPending
+             << " split_completed=" << progress.splitCompleted
+             << " reassign_completed=" << progress.reassignCompleted;
+    }
     void report() { index->GetIndexStat(0, false, false); index->GetDBStat(); }
 };
 int main(int argc, char** argv) {
     try {
         spacev::Args args(argc, argv);
-        SPFreshEngine engine(args); spacev::run(engine, args);
+        SPFreshEngine engine(args);
+        spacev::run(engine, args, &SPFreshEngine::maintenance_progress);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "SPACEV_ERROR: " << error.what() << std::endl; return 1;

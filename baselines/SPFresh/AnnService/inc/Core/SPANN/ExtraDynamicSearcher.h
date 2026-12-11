@@ -115,6 +115,9 @@ namespace SPTAG::SPANN {
 
         class SPDKThreadPool : public Helper::ThreadPool
         {
+#ifdef SPFRESH_SPACEV_STRICT
+            uint64_t completedJobs = 0;
+#endif
         public:
 #ifdef SPFRESH_SPACEV_STRICT
             std::atomic_uint64_t failedJobs{0};
@@ -140,6 +143,10 @@ namespace SPTAG::SPANN {
                 if (failedJobs.load()) throw std::runtime_error("SPFresh background maintenance failed");
                 return pending->load() == 0;
             }
+            std::pair<uint64_t, uint64_t> experimentProgress() {
+                std::lock_guard<std::mutex> lock(m_lock);
+                return {m_jobs.size() + currentJobs.load(), completedJobs};
+            }
 #endif
             void initSPDK(int numberOfThreads, ExtraDynamicSearcher<ValueType>* extraIndex) 
             {
@@ -161,21 +168,25 @@ namespace SPTAG::SPANN {
                                 currentJobs++;
 #endif
                                 j->exec(&m_abort);
+#ifndef SPFRESH_SPACEV_STRICT
                                 currentJobs--;
+#endif
                             }
                             catch (std::exception& e) {
                                 LOG(Helper::LogLevel::LL_Error, "ThreadPool: exception in %s %s\n", typeid(*j).name(), e.what());
 #ifdef SPFRESH_SPACEV_STRICT
                                 ++failedJobs;
-                                --currentJobs;
 #endif
                             }
 #ifdef SPFRESH_SPACEV_STRICT
-                            catch (...) { ++failedJobs; --currentJobs; }
+                            catch (...) { ++failedJobs; }
 #endif
                             
                             delete j;
 #ifdef SPFRESH_SPACEV_STRICT
+                            std::lock_guard<std::mutex> lock(m_lock);
+                            --currentJobs;
+                            ++completedJobs;
                             --(*pending);
 #endif
                         }
@@ -1616,6 +1627,16 @@ namespace SPTAG::SPANN {
 #else
             return m_splitThreadPool->allClear() && m_reassignThreadPool->allClear();
 #endif
+        }
+        MaintenanceProgress GetMaintenanceProgress() override {
+#ifdef SPFRESH_SPACEV_STRICT
+            if (m_splitThreadPool && m_reassignThreadPool) {
+                const auto split = m_splitThreadPool->experimentProgress();
+                const auto reassign = m_reassignThreadPool->experimentProgress();
+                return {split.first, split.second, reassign.first, reassign.second};
+            }
+#endif
+            return {};
         }
         void ForceCompaction() override { db->ForceCompaction(); }
         void GetDBStats() override { 

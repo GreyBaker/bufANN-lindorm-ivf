@@ -28,5 +28,5 @@
       "500000": [80, 96, 112, 128, 160, 192, 224, 256]
     }
   },
-  "selection": {"targets": [0.90, 0.95], "validation_repeats": 1}
+  "selection": {"targets": [0.90], "validation_repeats": 1}
 }

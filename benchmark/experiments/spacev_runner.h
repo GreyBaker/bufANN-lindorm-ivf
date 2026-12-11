@@ -218,7 +218,8 @@ void batch(Engine& engine, const Matrix& queries, size_t threads, size_t epoch,
 // and thread_enter/exit(). Translation into source IDs occurs only after joins;
 // concurrent neighbors are intentionally discarded, never scored.
 template<class Engine>
-void run(Engine& engine, const Args& args) {
+void run(Engine& engine, const Args& args,
+         void (Engine::*maintenance_progress)(std::ostream&) = nullptr) {
     auto mode = args.need("mode");
     check(mode == "static" || mode == "replay", "Unknown trial mode");
     auto output = std::filesystem::path(args.need("output"));
@@ -383,6 +384,7 @@ void run(Engine& engine, const Args& args) {
                      << " of=" << inserts.size() << " rate=" << done_i / std::max(window, 1e-9);
                 if (update_rate > 0)
                     line << " target_rate=" << update_rate << " max_lag_s=" << max_lag_us.load() / 1e6;
+                if (maintenance_progress) (engine.*maintenance_progress)(line);
                 std::cout << line.str() << std::endl;
             };
             std::thread reporter;
