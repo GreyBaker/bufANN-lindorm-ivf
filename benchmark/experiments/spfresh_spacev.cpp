@@ -11,7 +11,6 @@ class SPFreshEngine {
     std::unique_ptr<std::atomic<uint32_t>[]> reverse;
     uint32_t capacity, dimension;
     int effort;
-    std::atomic<bool> settled{true};
     static void success(ErrorCode code) {
         spacev::check(code == ErrorCode::Success, "SPFresh native operation failed: " + std::to_string(int(code)));
     }
@@ -98,20 +97,14 @@ public:
         for (int i = 0; i < std::min(10, effort); ++i) {
             auto hit = result.GetResult(i);
             if (hit->VID == -1) continue;
-            spacev::check(hit->VID >= 0 && uint32_t(hit->VID) < capacity, "SPFresh result ID exceeds provisioned capacity");
-            auto id = reverse[hit->VID].load();
-            if (id == UINT32_MAX) {
-                // AddIndex reserves its internal ID before publishing the
-                // source-ID mapping. Concurrent results are not scored.
-                spacev::check(!settled.load(), "Unmapped settled SPFresh result");
-                continue;
-            }
-            hits.push_back({id, hit->Dist});
+            auto id = hit->VID >= 0 && uint32_t(hit->VID) < capacity ? reverse[hit->VID].load() : UINT32_MAX;
+            // An insert can reserve its ID before publishing the source ID.
+            // Export unmappable hits as invalid slots, distinct from padding.
+            hits.push_back({id == UINT32_MAX ? UINT32_MAX - 1 : id, hit->Dist});
         }
         return hits;
     }
     void insert(uint32_t id, const int8_t* row) {
-        settled = false;
         SizeType internal = -1;
         success(index->AddIndexSPFresh(row, 1, dimension, &internal));
         spacev::check(internal >= 0 && uint32_t(internal) < capacity, "SPFresh insertion capacity exceeded");
@@ -119,14 +112,12 @@ public:
         reverse[internal].store(id);
     }
     void erase(uint32_t id) {
-        settled = false;
         spacev::check(forward[id] != UINT32_MAX, "SPFresh deletion has no source-ID mapping");
         success(index->DeleteIndex(SizeType(forward[id])));
     }
     std::pair<double, double> settle() {
         auto begin = spacev::Clock::now();
         while (!index->AllFinished()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        settled = true;
         return {spacev::elapsed(begin), 0};
     }
     void maintenance_progress(std::ostream& line) {

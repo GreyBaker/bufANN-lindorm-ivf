@@ -113,7 +113,10 @@ namespace SPTAG
 
             if (!m_extraSearcher->LoadIndex(m_options, m_versionMap)) return ErrorCode::Fail;
 
-            if (m_options.m_excludehead) m_vectorTranslateMap.reset((std::uint64_t*)(p_indexBlobs.back().Data()), [=](std::uint64_t* ptr) {});
+            if (m_options.m_excludehead) {
+                m_vectorTranslateCount = m_index->GetNumSamples();
+                m_vectorTranslateMap.reset((std::uint64_t*)(p_indexBlobs.back().Data()), [=](std::uint64_t* ptr) {});
+            }
 
             omp_set_num_threads(m_options.m_iSSDNumberOfThreads);
             return ErrorCode::Success;
@@ -157,8 +160,9 @@ namespace SPTAG
             if (!m_extraSearcher->LoadIndex(m_options, m_versionMap)) return ErrorCode::Fail;
 
             if (m_options.m_excludehead) {
-                m_vectorTranslateMap.reset(new std::uint64_t[m_index->GetNumSamples()], std::default_delete<std::uint64_t[]>());
-                IOBINARY(p_indexStreams[m_index->GetIndexFiles()->size()], ReadBinary, sizeof(std::uint64_t) * m_index->GetNumSamples(), reinterpret_cast<char*>(m_vectorTranslateMap.get()));
+                m_vectorTranslateCount = m_index->GetNumSamples();
+                m_vectorTranslateMap.reset(new std::uint64_t[m_vectorTranslateCount], std::default_delete<std::uint64_t[]>());
+                IOBINARY(p_indexStreams[m_index->GetIndexFiles()->size()], ReadBinary, sizeof(std::uint64_t) * m_vectorTranslateCount, reinterpret_cast<char*>(m_vectorTranslateMap.get()));
             }
 
             omp_set_num_threads(m_options.m_iSSDNumberOfThreads);
@@ -390,8 +394,7 @@ namespace SPTAG
             m_workspace->m_postingIDs.clear();
 
             float limitDist = p_queryResults->GetResult(0)->Dist * m_options.m_maxDistRatio;
-            int i = 0;
-            for (; i < p_queryResults->GetResultNum(); ++i)
+            for (int i = 0; i < p_queryResults->GetResultNum(); ++i)
             {
                 auto res = p_queryResults->GetResult(i);
                 if (res->VID == -1 || (limitDist > 0.1 && res->Dist > limitDist)) break;
@@ -399,24 +402,27 @@ namespace SPTAG
                 {
                     m_workspace->m_postingIDs.emplace_back(res->VID);
                 }
-                if (m_vectorTranslateMap.get() != nullptr) res->VID = static_cast<SizeType>((m_vectorTranslateMap.get())[res->VID]);
-                else {
-                    res->VID = -1;
-                    res->Dist = MaxDist;
-                }
             }
 
-            for (; i < p_queryResults->GetResultNum(); ++i)
-            {
+            // Online splits can add routing-only heads beyond the saved ID map.
+            // Initial heads can also outlive their source vector's deletion.
+            auto vectorCount = static_cast<std::uint64_t>(m_versionMap.GetVectorNum());
+            for (int i = 0; i < p_queryResults->GetResultNum(); ++i) {
                 auto res = p_queryResults->GetResult(i);
-                if (res->VID == -1) break;
-                if (m_vectorTranslateMap.get() != nullptr)  res->VID = static_cast<SizeType>((m_vectorTranslateMap.get())[res->VID]);
-                else {
-                    res->VID = -1;
-                    res->Dist = MaxDist;
+                if (m_vectorTranslateMap && res->VID >= 0 && res->VID < m_vectorTranslateCount) {
+                    auto id = m_vectorTranslateMap.get()[res->VID];
+                    if (id < vectorCount && !m_versionMap.Deleted(static_cast<SizeType>(id))) {
+                        res->VID = static_cast<SizeType>(id);
+                        continue;
+                    }
                 }
+                res->VID = -1;
+                res->Dist = MaxDist;
             }
-            if (m_vectorTranslateMap.get() != nullptr) p_queryResults->Reverse();
+            if (m_vectorTranslateMap) {
+                auto results = p_queryResults->GetResults();
+                std::make_heap(results, results + p_queryResults->GetResultNum(), COMMON::Compare);
+            }
             m_extraSearcher->SearchIndex(m_workspace.get(), *p_queryResults, m_index, p_stats);
             p_queryResults->SortResult();
             return ErrorCode::Success;
@@ -898,13 +904,14 @@ namespace SPTAG
 
                 if (m_extraSearcher != nullptr) {
                     if (m_options.m_excludehead) {
-                        m_vectorTranslateMap.reset(new std::uint64_t[m_index->GetNumSamples()], std::default_delete<std::uint64_t[]>());
+                        m_vectorTranslateCount = m_index->GetNumSamples();
+                        m_vectorTranslateMap.reset(new std::uint64_t[m_vectorTranslateCount], std::default_delete<std::uint64_t[]>());
                         std::shared_ptr<Helper::DiskIO> ptr = SPTAG::f_createIO();
                         if (ptr == nullptr || !ptr->Initialize((m_options.m_indexDirectory + FolderSep + m_options.m_headIDFile).c_str(), std::ios::binary | std::ios::in)) {
                             LOG(Helper::LogLevel::LL_Error, "Failed to open headIDFile file:%s\n", (m_options.m_indexDirectory + FolderSep + m_options.m_headIDFile).c_str());
                             return ErrorCode::Fail;
                         }
-                        IOBINARY(ptr, ReadBinary, sizeof(std::uint64_t) * m_index->GetNumSamples(), (char*)(m_vectorTranslateMap.get()));
+                        IOBINARY(ptr, ReadBinary, sizeof(std::uint64_t) * m_vectorTranslateCount, (char*)(m_vectorTranslateMap.get()));
                     }
                     if ((m_options.m_useKV || m_options.m_useSPDK) && m_options.m_preReassign) {
                         m_extraSearcher->RefineIndex(p_reader, m_index);
@@ -1134,5 +1141,4 @@ template class SPTAG::SPANN::Index<Type>; \
 
 #include "inc/Core/DefinitionList.h"
 #undef DefineVectorValueType
-
 

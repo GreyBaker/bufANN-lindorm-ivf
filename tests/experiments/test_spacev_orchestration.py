@@ -103,6 +103,90 @@ class OrchestrationTests(unittest.TestCase):
             self.assertTrue((attempts[0] / "failure.json").exists())
             self.assertNotEqual(attempts[0], attempts[1])
 
+    def test_completed_native_attempt_recovers_inactive_neighbors_without_replaying(self):
+        for recover_command in (False, True):
+            with self.subTest(recover_command=recover_command), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                profile = driver.read_json(driver.PRESET)
+                profile["dataset"].update(base_count=10, query_counts={"replay": 1, "end": 1})
+                profile["workload"].update(epochs=1, per_epoch=1, barriers=[0, 1])
+                config = {"id": "test", "label": "spacev100m-1-epochs", "profile": profile,
+                          "tools": {"spfresh_spacev": "unused"}}
+                driver.write_json(root / "experiment.json", config)
+                shared = {key: {"path": str(root / key)} for key in ("inputs", "queries", "trace")}
+                (root / "inputs").mkdir()
+                (root / "queries").mkdir()
+                (root / "trace").mkdir()
+                (root / "inputs/combined.bin").write_bytes(struct.pack("<II", 12, 1) + bytes(range(12)))
+                thresholds = {}
+                for cohort, epoch in (("replay", 0), ("replay", 1), ("end", 1)):
+                    (root / f"queries/{cohort}.bin").write_bytes(struct.pack("<IIb", 1, 1, 0))
+                    output = root / f"{cohort}-{epoch}.npy"
+                    np.save(output, np.array([121], dtype="<i8"))
+                    thresholds[f"{cohort}:{epoch}"] = str(output)
+                insert, delete = root / "trace/insert-001.u32", root / "trace/delete-001.u32"
+                insert.write_bytes(struct.pack("<II", 1, 10))
+                delete.write_bytes(struct.pack("<II", 1, 9))
+                (root / "trace/schedule.tsv").write_text(f"{json.dumps(str(insert))}\t{json.dumps(str(delete))}\n")
+                shared["thresholds"] = thresholds
+                for name, value in shared.items():
+                    driver.task(root, name, lambda _, value=value: value)
+                build = {"engine": "spfresh", "index": "initial-index", "posting_page_limit": 4}
+                driver.task(root, "spfresh-build", lambda _: build)
+
+                def native_run(argv, attempt, *args, **kwargs):
+                    driver.write_json(attempt / "command.json", {"argv": list(map(str, argv))})
+                    native = attempt / "native"
+                    native.mkdir()
+                    neighbors = struct.pack("<II", 1, 10) + b"".join(
+                        struct.pack("<If", i, i * i) for i in range(10))
+                    (native / "hits.bin").write_bytes(neighbors)
+                    records = [
+                        {"kind": "query", "epoch": 0, "cohort": "replay", "query_count": 1, "neighbors": "hits.bin"},
+                        {"kind": "mixed", "epoch": 1, "insert_count": 1, "delete_count": 1, "live_count": 10,
+                         "query_qps": 123},
+                        {"kind": "query", "epoch": 1, "cohort": "replay", "query_count": 1, "neighbors": "hits.bin"},
+                        {"kind": "query", "epoch": 1, "cohort": "end", "query_count": 1,
+                         "neighbors": "missing.bin" if recover_command else "hits.bin", "query_qps": 456},
+                    ]
+                    (native / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
+                    driver.write_json(native / "complete.json", {"mode": "replay", "version": 1})
+
+                with mock.patch.object(driver, "copy_spfresh"), \
+                        mock.patch.object(driver, "run_process", side_effect=native_run), \
+                        mock.patch.object(driver, "finish_trial",
+                                          side_effect=ValueError("returned ID deleted or not yet inserted")):
+                    with self.assertRaisesRegex(ValueError, "returned ID deleted"):
+                        driver.trial(root, config, shared, build, 32, "updates", runtime_pages=4)
+
+                with mock.patch.object(driver, "run_process") as process, mock.patch.object(driver, "copy_spfresh") as copy_index:
+                    if recover_command:
+                        with mock.patch.object(sys, "stdout", io.StringIO()) as output:
+                            self.assertEqual(driver.main(["recover", "--root", str(root)]), 0)
+                        summary = json.loads(output.getvalue())
+                        self.assertEqual(summary["recovered"], 1, summary["errors"])
+                    else:
+                        driver.trial(root, config, shared, build, 32, "updates", runtime_pages=4)
+                    process.assert_not_called()
+                    copy_index.assert_not_called()
+                result = driver.read_json(root / "tasks/spfresh-32-updates-0-1epochs/done.json")
+                before, mixed, replay, end = result["rows"]
+                self.assertEqual(before["recall_at_10"], 1.)
+                self.assertEqual(mixed["query_qps"], 123)
+                self.assertEqual(replay.get("recall_at_10"), .9, replay.get("scoring_error"))
+                self.assertEqual(replay["neighbor_inactive"], 1)
+                self.assertEqual(replay["scoring_status"], "degraded")
+                self.assertEqual(end["query_qps"], 456)
+                if recover_command:
+                    self.assertEqual(end["scoring_status"], "unavailable")
+                    self.assertNotIn("recall_at_10", end)
+                else:
+                    self.assertEqual(end["end_recall_at_10"], .9)
+                self.assertTrue((Path(result["recovered_from"]) / "failure.json").exists())
+                with (root / "results.csv").open(newline="") as stream:
+                    failures = [row for row in csv.DictReader(stream) if row["failure"]]
+                self.assertEqual([row["failure_recovered"] for row in failures], ["True"])
+
     def test_spfresh_failure_never_starts_ivf(self):
         config = {"profile": {"spfresh": {"irns": [32]}}}
         with mock.patch.object(driver, "prepare", return_value={}), \
@@ -325,8 +409,9 @@ class OrchestrationTests(unittest.TestCase):
                         mock.patch.object(driver, "select_points") as select:
                     driver.run_engine(root, config, {}, build, [48, 64, 96, 192], True)
                 select.assert_not_called()
-                self.assertEqual([(call.args[4], call.args[5], call.kwargs["runtime_pages"])
-                                  for call in run.call_args_list], [(32, "updates", 5)])
+                validation = [(32, "validation", None)] * config["profile"]["selection"]["validation_repeats"]
+                self.assertEqual([(call.args[4], call.args[5], call.kwargs.get("runtime_pages"))
+                                  for call in run.call_args_list], validation + [(32, "updates", 5)])
                 self.assertEqual(driver.read_json(report), {
                     "selected": [{"effort": 32}], "source": "fixed-initial"})
                 self.assertEqual(config, before)
@@ -352,6 +437,7 @@ class OrchestrationTests(unittest.TestCase):
             root = Path(temporary)
             profile = driver.read_json(driver.PRESET)
             del profile["spfresh"]["runtime_posting_page_limits"]
+            profile["selection"]["validation_repeats"] = 0
             config = {"profile": profile}
             build = {"engine": "spfresh"}
 

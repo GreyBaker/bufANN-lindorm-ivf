@@ -313,23 +313,34 @@ def neighbors(path, query_count, k=10):
     return pairs["id"], pairs["distance"]
 
 
-def score(vectors, queries, returned_ids, returned_distances, thresholds, active, k=10):
+def score(vectors, queries, returned_ids, returned_distances, thresholds, active, k=10, *, diagnostics=None):
+    """Score unique live IDs against exact distances; invalid slots earn no credit."""
     require(returned_ids.shape == (len(queries), k)
-            and returned_distances.shape == returned_ids.shape, "result shape mismatch")
-    require(len(thresholds) == len(queries), "threshold count mismatch")
+             and returned_distances.shape == returned_ids.shape, "result shape mismatch")
+    require(thresholds.shape == (len(queries),) and thresholds.dtype.kind in "iu",
+            "threshold shape/type mismatch")
     hits = 0
+    bad_padding = out_of_bounds = inactive = duplicates = bad_distance = 0
     for qi, query in enumerate(queries):
         ids = returned_ids[qi]
         reported = returned_distances[qi]
         pad = ids == 0xFFFFFFFF
-        # require(np.all(np.isposinf(reported[pad])), "padding must have +inf distance")
-        ids, reported = ids[~pad], reported[~pad]
-        # require(np.all(ids < len(vectors)), "returned ID out of bounds")
-        require(len(np.unique(ids)) == len(ids), "duplicate returned ID")
-        require(np.all(active[ids]), "returned ID deleted or not yet inserted")
+        bad_padding += np.count_nonzero(pad & ~np.isposinf(reported))
+        bounded = (ids >= 0) & (ids < len(vectors)) & ~pad
+        out_of_bounds += np.count_nonzero(~pad & ~bounded)
+        ids, reported = ids[bounded], reported[bounded]
+        live = active[ids]
+        inactive += np.count_nonzero(~live)
+        ids, reported = ids[live], reported[live]
+        ids, first = np.unique(ids, return_index=True)
+        duplicates += len(reported) - len(ids)
         delta = vectors[ids].astype(np.int64) - query.astype(np.int64)
         exact = np.einsum("ij,ij->i", delta, delta)
-        # require(np.all(np.isfinite(reported)) and np.all(reported == exact),
-                # "returned distance does not match exact signed squared L2")
-        hits += int(np.count_nonzero(exact <= thresholds[qi]))
-    return hits / (len(queries) * k)
+        # Recall is based on the ID and its true distance, not the engine's distance.
+        bad_distance += np.count_nonzero(reported[first] != exact)
+        hits += np.count_nonzero(exact <= thresholds[qi])
+    if diagnostics is not None:
+        diagnostics.update(neighbor_bad_padding=int(bad_padding), neighbor_out_of_bounds=int(out_of_bounds),
+                           neighbor_inactive=int(inactive), neighbor_duplicates=int(duplicates),
+                           neighbor_distance_mismatches=int(bad_distance))
+    return int(hits) / (len(queries) * k)

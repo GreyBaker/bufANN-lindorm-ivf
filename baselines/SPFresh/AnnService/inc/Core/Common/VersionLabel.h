@@ -63,7 +63,7 @@ namespace SPTAG
                 }
             }
 
-            inline SizeType GetVectorNum()
+            inline SizeType GetVectorNum() const
             {
                 return m_data.R();
             }

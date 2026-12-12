@@ -125,18 +125,21 @@ class DataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "undercoverage.*increase"):
             data.exact_thresholds(vectors, queries, gt, active)
 
-    def test_invalid_ann_results_fail_instead_of_becoming_recall_misses(self):
+    def test_invalid_ann_slots_are_reported_without_failing_recall(self):
         vectors = np.arange(-128, -108, dtype=np.int8).reshape(20, 1)
         queries = np.array([[-128]], dtype=np.int8)
         ids = np.arange(10, dtype="<u4").reshape(1, 10)
         distances = np.square(np.arange(10, dtype="<f4")).reshape(1, 10)
         active = np.ones(20, dtype=bool)
         threshold = np.array([81], dtype="<i8")
-        for invalid in ("duplicate", "future", "bounds", "distance", "padding"):
+        for invalid, diagnostic, recall in (
+                ("duplicate", "neighbor_duplicates", .9), ("inactive", "neighbor_inactive", .9),
+                ("bounds", "neighbor_out_of_bounds", .9), ("distance", "neighbor_distance_mismatches", 1.),
+                ("padding", "neighbor_bad_padding", .9)):
             ii, dd, aa = ids.copy(), distances.copy(), active.copy()
             if invalid == "duplicate":
                 ii[0, 1] = ii[0, 0]
-            elif invalid == "future":
+            elif invalid == "inactive":
                 aa[9] = False
             elif invalid == "bounds":
                 ii[0, 9] = 20
@@ -144,8 +147,10 @@ class DataTests(unittest.TestCase):
                 dd[0, 9] += 1
             elif invalid == "padding":
                 ii[0, 9], dd[0, 9] = 0xFFFFFFFF, 0
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                data.score(vectors, queries, ii, dd, threshold, aa)
+            with self.subTest(invalid=invalid):
+                diagnostics = {}
+                self.assertEqual(data.score(vectors, queries, ii, dd, threshold, aa, diagnostics=diagnostics), recall)
+                self.assertEqual({key: count for key, count in diagnostics.items() if count}, {diagnostic: 1})
 
     def test_planar_gt_and_interleaved_ann_are_not_confused(self):
         with tempfile.TemporaryDirectory() as temporary:

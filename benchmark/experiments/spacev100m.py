@@ -4,8 +4,8 @@
 prepare downloads the original matrices when --source/--queries are omitted,
 then prepares the full experiment directly; no pilot or test stage is required.
 Compilation and installation remain operator actions. Run inside the operator's
-resource scope. Successful tasks are reused; failed native attempts are retained
-and retries start from the initial index. See --help for the two commands.
+resource scope. Completed native attempts can be rescored without replaying
+epochs. Incomplete attempts are retained and retries start from the initial index.
 SPFresh starts at fixed IRN 32; run --tune-spfresh opts into grid tuning.
 
 Downloads use https://bigger-ann.s3.amazonaws.com/spacev-1b/ and resume .partial
@@ -23,9 +23,11 @@ import configparser
 import copy
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import signal
 import struct
@@ -63,31 +65,47 @@ def write_json(path, value):
         os.fsync(stream.fileno())
 
 
-def task(root, name, operation, cleanup=False):
+def replace_json(path, value):
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        write_json(temporary, value)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def task(root, name, operation, cleanup=False, *, recovered_attempt=None):
     directory = Path(root) / "tasks" / name
     done = directory / "done.json"
     if done.exists():
         return read_json(done)
-    attempt = directory / ("attempt-" + uuid.uuid4().hex[:12])
-    attempt.mkdir(parents=True)
-    print(json.dumps({"task": name, "state": "running"}), file=sys.stderr, flush=True)
+    attempt = recovered_attempt or directory / ("attempt-" + uuid.uuid4().hex[:12])
+    if recovered_attempt is None:
+        attempt.mkdir(parents=True)
+    state = "scoring_saved_attempt" if recovered_attempt else "running"
+    print(json.dumps({"task": name, "state": state, "attempt": attempt.name}), file=sys.stderr, flush=True)
     try:
         result = operation(attempt)
         work = result.pop("_work", [])
-        write_json(done, result)  # Only independent, fully scored tasks are reusable.
-        if cleanup:
-            # These three exact paths are created by this task, never reusable builds.
-            for path in map(Path, work):
+        replace_json(done, result)
+    except BaseException as error:
+        failure = attempt / "failure.json"
+        if not failure.exists():
+            write_json(failure, {"error": str(error)})
+        raise
+    if cleanup:
+        # Cleanup is best-effort after publication; failure here cannot lose results.
+        for path in map(Path, work):
+            try:
                 if path.parent != attempt or path.name not in (
                         "work-index", "private.heap", "private.heap.pq.bin"):
                     raise ValueError("unexpected trial work path")
-                if path.is_dir():
+                if path.is_dir() and not path.is_symlink():
                     shutil.rmtree(path)
-                elif path.exists():
-                    path.unlink()
-    except BaseException as error:
-        write_json(attempt / "failure.json", {"error": str(error)})
-        raise
+                else:
+                    path.unlink(missing_ok=True)
+            except (OSError, ValueError) as error:
+                print(f"{name}: cleanup of {path} failed: {error}", file=sys.stderr, flush=True)
     print(json.dumps({"task": name, "state": "done"}), file=sys.stderr, flush=True)
     return result
 
@@ -546,10 +564,14 @@ def build_ivf(root, config, shared, pq, nlist):
     return task(root, f"ivf-{nlist}-build", operation)
 
 
-def collect_native(native, mode, static_cohort, shared, config, metadata):
+def require_native_completion(native, mode):
     complete = read_json(native / "complete.json")
-    require(complete.get("version") == 1 and complete.get("mode") == mode, "native run incomplete")
-    records = [json.loads(line) for line in (native / "events.jsonl").read_text().splitlines()]
+    require(isinstance(complete, dict) and complete.get("version") == 1 and complete.get("mode") == mode,
+            "native run incomplete")
+
+
+def collect_native(native, mode, static_cohort, shared, config, metadata):
+    require_native_completion(native, mode)
     profile = config["profile"]
     dataset, workload = profile["dataset"], profile["workload"]
     expected = []
@@ -563,31 +585,71 @@ def collect_native(native, mode, static_cohort, shared, config, metadata):
             if mode == "replay" and epoch in workload["barriers"]:
                 expected.append(("query", "replay", epoch))
         expected.append(("query", "end", workload["epochs"]))
-    require([(r["kind"], r.get("cohort"), r["epoch"]) for r in records] == expected,
-            "native event counts/order mismatch")
-    vectors = matrix(Path(shared["inputs"]["path"]) / "combined.bin")
-    masks = live_masks(shared["trace"]["path"], dataset["base_count"], len(vectors), workload["epochs"])
-    mask_epoch, active = next(masks)
-    for record in records:
-        epoch = record["epoch"]
-        if record["kind"] == "mixed":
-            require(record["insert_count"] == record["delete_count"] == workload["per_epoch"]
-                    and record["live_count"] == dataset["base_count"], "native mutation counts mismatch")
+    events, issues = {}, []
+    try:
+        lines = (native / "events.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as error:
+        lines = []
+        issues.append(str(error))
+    for line_number, line in enumerate(lines, 1):
+        try:
+            record = json.loads(line, parse_constant=lambda _: None)
+            key = (record["kind"], record.get("cohort"), record["epoch"])
+            require(key in expected and key not in events, "unexpected or duplicate event")
+            events[key] = record
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            issues.append(f"event line {line_number}: {error}")
+    if list(events) != [key for key in expected if key in events]:
+        issues.append("native events out of order")
+
+    records = []
+    vectors, mask_epoch = None, -1
+    for kind, native_cohort, epoch in expected:
+        record = events.get((kind, native_cohort, epoch))
+        if record is None:
+            record = {"kind": kind, "cohort": native_cohort, "epoch": epoch,
+                      "measurement_error": "missing native event"}
+        if kind == "mixed":
+            if not record.get("measurement_error") and (
+                    record.get("insert_count") != workload["per_epoch"]
+                    or record.get("delete_count") != workload["per_epoch"]
+                    or record.get("live_count") != dataset["base_count"]):
+                record["measurement_error"] = "native mutation counts mismatch"
         else:
-            cohort = static_cohort if record["cohort"] == "static" else record["cohort"]
-            require(record["query_count"] == dataset["query_counts"][cohort], "query count mismatch")
-            while mask_epoch < epoch:
-                mask_epoch, active = next(masks)
-            query = matrix(Path(shared["queries"]["path"]) / f"{cohort}.bin")
-            ids, distances = neighbors(native / record["neighbors"], len(query))
-            threshold = np.load(shared["thresholds"][f"{cohort}:{epoch}"], allow_pickle=False)
-            record["recall_at_10"] = score(vectors, query, ids, distances, threshold, active)
-            record["scored_cohort"] = cohort
-            if record["cohort"] in ("replay", "end"):
-                record[record["cohort"] + "_recall_at_10"] = record["recall_at_10"]
+            cohort = static_cohort if native_cohort == "static" else native_cohort
+            record.update(scored_cohort=cohort, scoring_status="unavailable")
+            try:
+                require(record.get("query_count") == dataset["query_counts"][cohort],
+                        record.get("measurement_error", "query count mismatch"))
+                if vectors is None:
+                    trace = shared["trace"]["path"]
+                    vectors = matrix(Path(shared["inputs"]["path"]) / "combined.bin")
+                    masks = live_masks(trace, dataset["base_count"], len(vectors), workload["epochs"])
+                while mask_epoch < epoch:
+                    state = next(masks, None)
+                    require(state is not None, f"live trace has no state at epoch {epoch}")
+                    mask_epoch, active = state
+                query = matrix(Path(shared["queries"]["path"]) / f"{cohort}.bin")
+                name = record["neighbors"]
+                require(Path(name).name == name, "invalid neighbor artifact path")
+                ids, distances = neighbors(native / name, len(query))
+                threshold = np.load(shared["thresholds"][f"{cohort}:{epoch}"], allow_pickle=False)
+                diagnostics = {}
+                recall = score(vectors, query, ids, distances, threshold, active, diagnostics=diagnostics)
+                record.update(diagnostics, recall_at_10=recall,
+                              scoring_status="degraded" if any(diagnostics.values()) else "ok")
+                if native_cohort in ("replay", "end"):
+                    record[native_cohort + "_recall_at_10"] = recall
+            except Exception as error:
+                # Keep measurements and other checkpoints even if this recall
+                # cannot be computed. Missing evidence is not a recall of zero.
+                record["scoring_error"] = f"{type(error).__name__}: {error}"
         record.update(metadata)
         record.update(experiment_id=config["id"], label=config["label"],
                       replacement_fraction=epoch * workload["per_epoch"] / dataset["base_count"])
+        records.append(record)
+    if issues:
+        records[0]["collection_error"] = "; ".join(issues)
     return records
 
 
@@ -622,6 +684,55 @@ def trial_group(config, build):
     return group
 
 
+def trial_metadata(config, build, effort, phase, repeat, configuration_id, workers, pools, runtime_pages):
+    spfresh = build["engine"] == "spfresh"
+    foreground = pools["insert_threads"] + pools["delete_threads"]
+    workload = config["profile"]["workload"]
+    return {
+        "engine": build["engine"], "nlist": build.get("nlist"), "effort": effort,
+        "actual_postings": build.get("actual_postings"), "target_head_ratio": build.get("target_head_ratio"),
+        "exclude_head": build.get("exclude_head", True) if spfresh else None,
+        "query_threads": workers, **pools, "mutation_threads": foreground,
+        "update_threads": sum(pools.values()),
+        "worker_profile": "table3" if config.get("table3_workers") else "matched-default",
+        "trajectory_epochs": workload["epochs"] if phase == "updates" else 0,
+        "update_rate_target": float(workload.get("update_rate", 0)),
+        "posting_page_limit": build.get("posting_page_limit", 4) if spfresh else None,
+        "runtime_posting_page_limit": runtime_pages,
+        "phase": phase, "repeat": repeat, "configuration_id": configuration_id,
+    }
+
+
+def finish_trial(attempt, mode, cohort, shared, config, metadata, *, recovered=False):
+    native = attempt / "native"
+    rows = collect_native(native, mode, cohort, shared, config, {**metadata, "artifacts": str(native)})
+    result = {"rows": rows, "effort": metadata["effort"]}
+    if recovered:
+        result["recovered_from"] = str(attempt)
+    try:
+        replace_json(attempt / "metrics.json", rows)
+    except OSError as error:
+        # The task marker and CSV can still be writable if this attempt is not.
+        rows.append({**metadata, "artifacts": str(native), "collection_error": f"metrics.json: {error}"})
+    if any(row.get("scoring_status") == "unavailable" or row.get("measurement_error")
+           or row.get("collection_error") for row in rows):
+        print(f"{attempt.parent.name}: saved measurements with collection issues; see results.csv",
+              file=sys.stderr, flush=True)
+    else:
+        names = ("work-index",) if metadata["engine"] == "spfresh" else ("private.heap", "private.heap.pq.bin")
+        result["_work"] = [str(attempt / name) for name in names]
+    return result
+
+
+def completed_attempts(directory):
+    attempts = (marker.parent.parent for marker in directory.glob("attempt-*/native/complete.json"))
+    return sorted(attempts, key=lambda attempt: attempt.stat().st_mtime_ns, reverse=True)
+
+
+def saved_argv(attempt):
+    return read_json(attempt / "command.json")["argv"]
+
+
 def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False, *, runtime_pages=None):
     engine = build["engine"]
     group = trial_group(config, build)
@@ -638,24 +749,21 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False, *
     if runtime_pages is None:
         runtime_pages = build_pages
     runtime_suffix = f"-runpages{runtime_pages}" if runtime_pages != build_pages else ""
+    profile = config["profile"]
+    epochs = profile["workload"]["epochs"]
+    # Keep separate task IDs for a changed horizon, worker count or posting limit.
+    suffix = f"-{epochs}epochs" if mode == "replay" and epochs != 100 else ""
+    name = f"{group}-{effort}-{phase}-{repeat}{suffix}{worker_suffix}{runtime_suffix}"
+    directory = Path(root) / "tasks" / name
+    metadata = trial_metadata(config, build, effort, phase, repeat, f"{group}-{effort}{worker_suffix}{runtime_suffix}",
+                              workers, pools, runtime_pages)
+    update_rate = metadata["update_rate_target"]
+    trace_schedule = Path(shared["trace"]["path"]) / "schedule.tsv"
 
-    def operation(attempt):
-        index = build["index"]
-        if engine == "spfresh":
-            index = copy_spfresh(index, attempt / "work-index")
-        native = attempt / "native"  # Native creates it; it must not already exist.
-        profile = config["profile"]
-        update_rate = float(profile["workload"].get("update_rate", 0))
-        require(update_rate >= 0, "workload.update_rate must be >= 0")
-        schedule = Path(shared["trace"]["path"]) / "schedule.tsv"
-        if mode == "replay":
-            # Keep the saved full trace intact; native execution consumes only
-            # this horizon's prefix, including its independent final query pass.
-            lines = schedule.read_text().splitlines(keepends=True)
-            epochs = profile["workload"]["epochs"]
-            # require(len(lines) >= epochs, "saved trace is shorter than the requested horizon")
-            schedule = attempt / "schedule.tsv"
-            schedule.write_text("".join(lines[:epochs]))
+    def command_for(attempt):
+        index = attempt / "work-index" if engine == "spfresh" else build["index"]
+        native = attempt / "native"
+        schedule = attempt / "schedule.tsv" if mode == "replay" else trace_schedule
         command = [config["tools"][engine + "_spacev"], "--mode", mode, "--index", index,
                    "--source", Path(shared["inputs"]["path"]) / "combined.bin",
                    "--query", Path(shared["queries"]["path"]) / f"{cohort}.bin",
@@ -674,40 +782,46 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False, *
             command.extend(("--append-threads", pools["append_threads"],
                             "--reassign-threads", pools["reassign_threads"],
                             "--posting-pages", runtime_pages))
-        run_process(command, attempt, config, ready=True)
-        rows = collect_native(native, mode, cohort, shared, config, {
-            "engine": engine, "nlist": build.get("nlist"), "effort": effort,
-            "actual_postings": build.get("actual_postings"),
-            "target_head_ratio": build.get("target_head_ratio"),
-            "exclude_head": build.get("exclude_head", True) if engine == "spfresh" else None,
-            "query_threads": workers,
-            **pools, "mutation_threads": foreground, "update_threads": sum(pools.values()),
-            "worker_profile": "table3" if config.get("table3_workers") else "matched-default",
-            "trajectory_epochs": profile["workload"]["epochs"] if mode == "replay" else 0,
-            "update_rate_target": update_rate,
-            "posting_page_limit": build_pages, "runtime_posting_page_limit": runtime_pages,
-            "phase": phase, "repeat": repeat,
-            "configuration_id": f"{group}-{effort}{worker_suffix}{runtime_suffix}",
-            "artifacts": str(native)})
-        write_json(attempt / "metrics.json", rows)
-        work = [attempt / "work-index"] if engine == "spfresh" else [
-            p for p in (attempt / "private.heap", attempt / "private.heap.pq.bin") if p.exists()]
-        return {"rows": rows, "effort": effort, "_work": list(map(str, work))}
-    epochs = config["profile"]["workload"]["epochs"]
-    # Keep separate task IDs for a changed horizon, worker count or posting limit.
-    suffix = f"-{epochs}epochs" if mode == "replay" and epochs != 100 else ""
-    result = task(root, f"{group}-{effort}-{phase}-{repeat}{suffix}{worker_suffix}{runtime_suffix}",
-                  operation, cleanup)
+        return command
+
+    recovered_attempt = None
+    if not (directory / "done.json").exists():
+        for attempt in completed_attempts(directory):
+            try:
+                if saved_argv(attempt) == list(map(str, command_for(attempt))):
+                    require_native_completion(attempt / "native", mode)
+                    recovered_attempt = attempt
+                    break
+            except (OSError, ValueError, KeyError) as error:
+                print(f"{name}: cannot reuse saved attempt {attempt.name}: {error}", file=sys.stderr)
+
+    def operation(attempt):
+        if recovered_attempt is None:
+            require(math.isfinite(update_rate) and update_rate >= 0, "workload.update_rate must be finite and >= 0")
+            if engine == "spfresh":
+                copy_spfresh(build["index"], attempt / "work-index")
+            if mode == "replay":
+                # Keep the saved full trace intact; native consumes its prefix.
+                lines = trace_schedule.read_text().splitlines(keepends=True)
+                (attempt / "schedule.tsv").write_text("".join(lines[:epochs]))
+            run_process(command_for(attempt), attempt, config, ready=True)
+        return finish_trial(attempt, mode, cohort, shared, config, metadata, recovered=recovered_attempt is not None)
+
+    result = task(root, name, operation, cleanup, recovered_attempt=recovered_attempt)
     export_results(root)
     return result
 
 
 def select_points(points, targets):
     selected, missed = {}, []
+    measured = [(point, point["rows"][0]) for point in points if point.get("rows")]
     for target in targets:
-        eligible = [p for p in points if p["rows"][0]["recall_at_10"] >= target]
+        eligible = [(point, row["query_qps"]) for point, row in measured
+                    if row.get("scoring_status") != "unavailable"
+                    and isinstance(row.get("recall_at_10"), (int, float)) and row["recall_at_10"] >= target
+                    and isinstance(row.get("query_qps"), (int, float)) and math.isfinite(row["query_qps"])]
         if eligible:
-            best = max(eligible, key=lambda p: p["rows"][0]["query_qps"])
+            best, _ = max(eligible, key=lambda point: point[1])
             selected.setdefault(best["effort"], []).append(target)
         else:
             missed.append(target)
@@ -769,18 +883,116 @@ def run_all(root, config, cleanup=False):
         run_engine(root, config, shared, build, grid, cleanup)
 
 
+def recover_attempt(root, config, attempt):
+    """Reconstruct a legacy trial from its exact recorded launch and prepared inputs."""
+    name = attempt.parent.name
+    match = re.fullmatch(r"(spfresh[0-9a-z-]*|ivf-\d[0-9a-z-]*)-(\d+)-(tuning|validation|updates)-(\d+)"
+                         r"(?:-(\d+)epochs)?((?:-[0-9a-z]+)*)", name)
+    require(match is not None, f"unrecognized trial task: {name}")
+    group, effort, phase, repeat, epochs, suffix = match.groups()
+    argv = saved_argv(attempt)
+    require(len(argv) % 2 == 1, "malformed saved native command")
+    args = dict(zip(argv[1::2], argv[2::2]))
+    mode = "replay" if phase == "updates" else "static"
+    cohort = "tuning" if phase == "tuning" else "replay"
+    require(args["--mode"] == mode and int(args["--effort"]) == int(effort)
+            and Path(args["--output"]).resolve() == (attempt / "native").resolve(),
+            "saved native command does not match trial")
+
+    tasks = root / "tasks"
+    shared = {key: read_json(tasks / key / "done.json") for key in ("inputs", "queries", "trace", "thresholds")}
+    require(Path(args["--source"]).resolve() == (Path(shared["inputs"]["path"]) / "combined.bin").resolve()
+            and Path(args["--query"]).resolve() == (Path(shared["queries"]["path"]) / f"{cohort}.bin").resolve(),
+            "saved trial refers to different input or query artifacts")
+    config = copy.deepcopy(config)
+    workload = config["profile"]["workload"]
+    if mode == "replay":
+        schedule_epochs = len(Path(args["--schedule"]).read_text().splitlines())
+        require(schedule_epochs == int(epochs or 100), "saved schedule does not match trial horizon")
+        require(Path(args["--end-query"]).resolve() ==
+                (Path(shared["queries"]["path"]) / "end.bin").resolve(), "saved end queries differ")
+        workload["barriers"] = [int(epoch) for epoch in args["--barriers"].split(",") if epoch]
+        if workload["epochs"] != schedule_epochs:
+            workload["epochs"] = schedule_epochs
+            config["label"] = "spacev100m" if schedule_epochs == 100 else f"spacev100m-{schedule_epochs}-epochs"
+        shortened = tasks / f"thresholds-{schedule_epochs}epochs" / "done.json"
+        if shortened.is_file():
+            shared["thresholds"].update(read_json(shortened))
+    workload["update_rate"] = float(args.get("--update-rate", 0))
+
+    spfresh = group.startswith("spfresh")
+    exclude_head = not group.startswith("spfresh-excludehead-false")
+    build_name = ("spfresh-build" if exclude_head else "spfresh-build-excludehead-false") if spfresh else (
+        f"ivf-{group.split('-')[1]}-build")
+    build_marker = tasks / build_name / "done.json"
+    build = read_json(build_marker) if build_marker.is_file() else {}
+    if spfresh:
+        build.update(engine="spfresh", exclude_head=exclude_head)
+        runtime_pages = int(args.get("--posting-pages", build.get("posting_page_limit", 4)))
+    else:
+        build.update(engine="ivf", nlist=int(group.split("-")[1]))
+        runtime_pages = None
+    legacy_threads = int(args.get("--mutation-threads", 2)) // 2
+    pools = {
+        "insert_threads": int(args.get("--insert-threads", legacy_threads)),
+        "delete_threads": int(args.get("--delete-threads", legacy_threads)),
+        "append_threads": int(args.get("--append-threads", 1)) if spfresh else 0,
+        "reassign_threads": int(args.get("--reassign-threads", 1)) if spfresh else 0,
+    }
+    workers = int(args.get("--query-threads", 2))
+    config["table3_workers"] = workers == 8
+    metadata = trial_metadata(config, build, int(effort), phase, int(repeat), f"{group}-{effort}{suffix}",
+                              workers, pools, runtime_pages)
+    return task(root, name, lambda _: finish_trial(attempt, mode, cohort, shared, config, metadata, recovered=True),
+                recovered_attempt=attempt)
+
+
+def recover_results(root, config, task_name=None):
+    require(task_name is None or (Path(task_name).name == task_name and task_name not in (".", "..")),
+            "--task must be a task directory name")
+    tasks = root / "tasks"
+    directories = [tasks / task_name] if task_name else sorted(tasks.glob("*"))
+    recovered, errors = 0, []
+    for directory in directories:
+        if (directory / "done.json").exists():
+            continue
+        for attempt in completed_attempts(directory):
+            try:
+                recover_attempt(root, config, attempt)
+                recovered += 1
+                break
+            except Exception as error:
+                errors.append({"task": directory.name, "attempt": attempt.name, "error": str(error)})
+    export_results(root)
+    return recovered, errors
+
+
 def export_results(root):
-    rows = []
+    rows, recovered_attempts = [], set()
     for done in sorted((Path(root) / "tasks").glob("*/done.json")):
-        rows.extend(read_json(done).get("rows", []))
+        try:
+            result = read_json(done)
+            measurements = result.get("rows", [])
+            require(isinstance(measurements, list) and all(isinstance(row, dict) for row in measurements),
+                    "bad measurement rows")
+            if result.get("recovered_from"):
+                recovered_attempts.add(Path(result["recovered_from"]).resolve())
+            rows.extend(measurements)
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            rows.append({"phase": done.parent.name, "collection_error": str(error), "artifacts": str(done)})
     for row in rows:
         if row.get("engine") == "spfresh":
             row.setdefault("exclude_head", True)  # All pre-split SPFresh trials used true.
             # Before the runtime grid, the loader used the build limit.
             row.setdefault("runtime_posting_page_limit", row.get("posting_page_limit", 4))
     for failure in sorted((Path(root) / "tasks").glob("*/attempt-*/failure.json")):
-        rows.append({"phase": failure.parent.parent.name, "failure": read_json(failure)["error"],
-                     "artifacts": str(failure.parent)})
+        try:
+            error = read_json(failure)["error"]
+        except (OSError, ValueError, KeyError, TypeError) as unreadable:
+            error = f"Unreadable failure marker: {unreadable}"
+        rows.append({"phase": failure.parent.parent.name, "failure": error,
+                     "artifacts": str(failure.parent),
+                     "failure_recovered": failure.parent.resolve() in recovered_attempts})
     fields = sorted({key for row in rows for key in row})
     temporary = Path(root) / "results.csv.tmp"
     with temporary.open("w", newline="") as stream:
@@ -795,7 +1007,9 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     prep = commands.add_parser("prepare", help="download dataset, materialize inputs, trace and signed GT")
     run = commands.add_parser("run", help="SPFresh fully, then configured IVF grids; resume done tasks")
-    for command in (prep, run):
+    recovery = commands.add_parser("recover", help="score saved completed native trials; run no native jobs")
+    recovery.add_argument("--task", help="recover only this task directory name")
+    for command in (prep, run, recovery):
         command.add_argument("--root", type=Path, required=True)
     for field in ("ivf-build-dir", "spfresh-build-dir", "pq-build-dir", "gt-tool",
                   "inputs-from"):
@@ -821,6 +1035,12 @@ def main(argv=None):
         if args.command == "prepare":
             config = prepare_config(args)
             prepare(args.root.resolve(), config)
+        elif args.command == "recover":
+            root = args.root.resolve()
+            recovered, errors = recover_results(root, read_json(root / "experiment.json"), args.task)
+            print(json.dumps({"state": "done_with_issues" if errors else "done", "command": "recover",
+                              "recovered": recovered, "errors": errors}))
+            return 0
         else:
             config = read_json(args.root / "experiment.json")
             if args.build_cpus:
