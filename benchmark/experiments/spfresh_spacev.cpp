@@ -42,10 +42,11 @@ public:
         set("Update", args.need("mode") == "static" ? "false" : "true");
         set("UseDirectIO", "false");  // buffered I/O: the OS page cache serves RocksDB reads
         set("InPlace", "false"); set("DisableReassign", "false");
-        auto append_threads = args.number("append-threads", 1);
-        auto reassign_threads = args.number("reassign-threads", 1);
+        // The artifact routes reassign jobs to the split pool.
+        auto append_threads = args.number("append-threads", 2);
+        auto reassign_threads = args.number("reassign-threads", 0);
         spacev::check(append_threads > 0 && append_threads <= 128 &&
-                      reassign_threads > 0 && reassign_threads <= 128, "Invalid SPFresh background workers");
+                      reassign_threads <= 128, "Invalid SPFresh background workers");
         set("AppendThreadNum", std::to_string(append_threads));
         set("ReassignThreadNum", std::to_string(reassign_threads)); set("ReassignK", "16");
         set("SearchInternalResultNum", args.need("effort"));
@@ -122,10 +123,9 @@ public:
     }
     void maintenance_progress(std::ostream& line) {
         const auto progress = index->GetMaintenanceProgress();
+        // These pool totals include split, merge, and reassign jobs.
         line << " split_pending=" << progress.splitPending
-             << " reassign_pending=" << progress.reassignPending
-             << " split_completed=" << progress.splitCompleted
-             << " reassign_completed=" << progress.reassignCompleted;
+             << " split_completed=" << progress.splitCompleted;
     }
     void report() { index->GetIndexStat(0, false, false); index->GetDBStat(); }
 };

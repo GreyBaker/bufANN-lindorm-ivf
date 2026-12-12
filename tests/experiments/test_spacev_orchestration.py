@@ -137,7 +137,7 @@ class OrchestrationTests(unittest.TestCase):
                     driver.task(root, name, lambda _, value=value: value)
                 build = {"engine": "spfresh", "index": "initial-index", "posting_page_limit": 4}
                 driver.task(root, "spfresh-build", lambda _: build)
-                task_name = "spfresh-32-updates-0-1epochs"
+                task_name = "spfresh-a2-r0-32-updates-0-1epochs"
                 if recover_command:
                     (root / "source-queries.bin").write_bytes(struct.pack("<IIbbb", 3, 1, 0, 0, 1))
                     np.save(root / "queries/source-rows.npy", np.array([0, 1], dtype="<u4"))
@@ -199,6 +199,9 @@ class OrchestrationTests(unittest.TestCase):
                 before, mixed, *milestones, replay, end = result["rows"]
                 self.assertEqual(before["recall_at_10"], 1.)
                 self.assertEqual(mixed["query_qps"], 123)
+                self.assertEqual(mixed["append_threads"], 2)
+                self.assertEqual(mixed["reassign_threads"], 0)
+                self.assertEqual(mixed["reassign_pool"], "shared")
                 self.assertEqual(replay.get("recall_at_10"), .9, replay.get("scoring_error"))
                 self.assertEqual(replay["neighbor_inactive"], 1)
                 self.assertEqual(replay["scoring_status"], "degraded")
@@ -288,17 +291,19 @@ class OrchestrationTests(unittest.TestCase):
                                  [4, 4, 5] * 2)
                 self.assertEqual([call.args[0] for call in copies.call_args_list],
                                  ["original"] * 3 + ["including-head"] * 3)
-                groups = [driver.trial_group(config, build) for build in (true_build, false_build)]
-                self.assertNotEqual(*groups)
-                for group, exclude_head in zip(groups, (True, False)):
+                for build in (true_build, false_build):
+                    group = driver.trial_group(config, build)
+                    update_group = driver.trial_group(config, build, updates=True)
+                    exclude_head = build.get("exclude_head", True)
                     self.assertEqual(driver.read_json(root / f"tasks/{group}/selection.json")["selected"],
                                       [{"effort": 32}])
                     rows = [driver.read_json(path)["rows"][0]
-                            for path in (root / "tasks").glob(f"{group}-*/done.json")]
-                    # A default true-group prefix also matches false-group names.
+                            for path in (root / "tasks").glob("spfresh-*/done.json")]
                     rows = [row for row in rows if row["exclude_head"] == exclude_head]
                     self.assertEqual(len(rows), 3)
-                    self.assertTrue(all(row["configuration_id"].startswith(group + "-") for row in rows))
+                    for row in rows:
+                        prefix = update_group if row["phase"] == "updates" else group
+                        self.assertTrue(row["configuration_id"].startswith(prefix + "-"))
                     self.assertTrue(all(row["posting_page_limit"] == 4 for row in rows))
                     updates = sorted((row for row in rows if row["phase"] == "updates"),
                                      key=lambda row: row["runtime_posting_page_limit"])
@@ -419,8 +424,10 @@ class OrchestrationTests(unittest.TestCase):
             for engine in ("spfresh", "ivf"):
                 self.assertEqual(sum(driver.update_workers(effective, engine).values()), 7)
                 self.assertEqual(sum(driver.update_workers(config, engine).values()), 4)
+            self.assertEqual(driver.update_workers(config, "spfresh"), {
+                "insert_threads": 1, "delete_threads": 1, "append_threads": 2, "reassign_threads": 0})
             self.assertEqual(driver.update_workers(effective, "spfresh"), {
-                "insert_threads": 3, "delete_threads": 1, "append_threads": 1, "reassign_threads": 2})
+                "insert_threads": 3, "delete_threads": 1, "append_threads": 3, "reassign_threads": 0})
             self.assertEqual(driver.update_workers(effective, "ivf"), {
                 "insert_threads": 6, "delete_threads": 1, "append_threads": 0, "reassign_threads": 0})
             self.assertEqual(driver.read_json(root / "experiment.json"), config)
@@ -513,6 +520,13 @@ class OrchestrationTests(unittest.TestCase):
                     shared = {name: {"path": str(root)} for name in ("inputs", "queries", "trace")}
                     (root / "schedule.tsv").write_text('"insert" "delete"\n' * 50)
                     build = {"engine": engine, "index": "initial-index", "nlist": 400000}
+                    updates = phase == "updates"
+                    if engine == "spfresh" and updates:
+                        old_result = {"effort": 64, "rows": []}
+                        legacy_tasks = ("spfresh-64-updates-0-50epochs",
+                                        "spfresh-8search-a1-r2-64-updates-0-50epochs-i3-d1")
+                        for name in legacy_tasks:
+                            driver.task(root, name, lambda _: old_result)
                     def collect(native, mode, cohort, shared, config, metadata):
                         return [metadata]
                     with mock.patch.object(driver, "copy_spfresh", side_effect=lambda source, dest: dest), \
@@ -527,14 +541,20 @@ class OrchestrationTests(unittest.TestCase):
                     self.assertEqual(baseline["rows"][0]["query_threads"], 2)
                     self.assertEqual(baseline["rows"][0]["update_threads"], 4)
                     command = process.call_args.args[0]
-                    pools = driver.update_workers(config, engine)
+                    pools = driver.update_workers(config, engine, updates=updates)
                     self.assertEqual(command[command.index("--query-threads") + 1], 8)
                     for name in ("insert_threads", "delete_threads"):
                         flag = "--" + name.replace("_", "-")
                         self.assertEqual(command[command.index(flag) + 1], pools[name])
                     if engine == "spfresh":
-                        self.assertEqual(command[command.index("--append-threads") + 1], 1)
-                        self.assertEqual(command[command.index("--reassign-threads") + 1], 2)
+                        self.assertEqual(command[command.index("--append-threads") + 1], 3 if updates else 1)
+                        self.assertEqual(command[command.index("--reassign-threads") + 1], 0 if updates else 2)
+                        if updates:
+                            baseline_command = process.call_args_list[0].args[0]
+                            self.assertEqual(baseline_command[baseline_command.index("--append-threads") + 1], 2)
+                            self.assertEqual(baseline_command[baseline_command.index("--reassign-threads") + 1], 0)
+                            for name in legacy_tasks:
+                                self.assertEqual(driver.read_json(root / "tasks" / name / "done.json"), old_result)
                     else:
                         self.assertNotIn("--append-threads", command)
                         self.assertNotIn("--reassign-threads", command)
@@ -544,7 +564,9 @@ class OrchestrationTests(unittest.TestCase):
                     self.assertEqual(row["worker_profile"], "table3")
                     for name, count in pools.items():
                         self.assertEqual(row[name], count)
-                    group = ("spfresh-8search-a1-r2" if engine == "spfresh" else "ivf-400000-8search")
+                    group = "ivf-400000-8search"
+                    if engine == "spfresh":
+                        group = "spfresh-8search-a3-r0" if updates else "spfresh-8search-a1-r2"
                     suffix = ("-50epochs-i3-d1" if engine == "spfresh" else
                               "-50epochs-i6-d1") if phase == "updates" else ""
                     self.assertTrue((root / f"tasks/{group}-64-{phase}-0{suffix}/done.json").exists())

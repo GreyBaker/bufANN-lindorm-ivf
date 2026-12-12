@@ -727,18 +727,22 @@ def query_workers(config):
     return config["profile"].get("resources", {}).get("query_threads", 2)
 
 
-def update_workers(config, engine):
-    # Equal budgets include SPFresh's append/reassignment pools. Table 3
-    # specifies aggregate counts, not this adapter's foreground/background split.
-    counts = (3, 1, 1, 2) if config.get("table3_workers") else (1, 1, 1, 1)
+def update_workers(config, engine, *, updates=True):
+    # Table 3 specifies aggregate counts, not this adapter's pool allocation.
+    insert, delete, append, reassign = (3, 1, 1, 2) if config.get("table3_workers") else (1, 1, 1, 1)
     if engine != "spfresh":
         # Keep one deletion worker and give the rest of the matched budget
         # to IVF's synchronous insertion path (it has no separate update pools).
-        counts = (sum(counts) - 1, 1, 0, 0)
-    return dict(zip(("insert_threads", "delete_threads", "append_threads", "reassign_threads"), counts))
+        insert, append, reassign = insert + append + reassign, 0, 0
+    elif updates:
+        # ReassignAsync submits to the append/split pool. Keep static argv
+        # stable for recovery; the index doesn't start either pool in static mode.
+        append, reassign = append + reassign, 0
+    return {"insert_threads": insert, "delete_threads": delete,
+            "append_threads": append, "reassign_threads": reassign}
 
 
-def trial_group(config, build):
+def trial_group(config, build, *, updates=False):
     engine = build["engine"]
     group = "spfresh" if engine == "spfresh" else f"ivf-{build['nlist']}"
     if engine == "spfresh" and not build.get("exclude_head", True):
@@ -746,7 +750,7 @@ def trial_group(config, build):
     workers = query_workers(config)
     if workers != 2:
         group += f"-{workers}search"
-    pools = update_workers(config, engine)
+    pools = update_workers(config, engine, updates=updates)
     if engine == "spfresh" and (pools["append_threads"], pools["reassign_threads"]) != (1, 1):
         group += f"-a{pools['append_threads']}-r{pools['reassign_threads']}"
     return group
@@ -762,6 +766,7 @@ def trial_metadata(config, build, effort, phase, repeat, configuration_id, worke
         "exclude_head": build.get("exclude_head", True) if spfresh else None,
         "query_threads": workers, **pools, "mutation_threads": foreground,
         "update_threads": sum(pools.values()),
+        "reassign_pool": "shared" if spfresh and phase == "updates" and pools["reassign_threads"] == 0 else None,
         "worker_profile": "table3" if config.get("table3_workers") else "matched-default",
         "trajectory_epochs": workload["epochs"] if phase == "updates" else 0,
         "update_rate_target": float(workload.get("update_rate", 0)),
@@ -803,11 +808,12 @@ def saved_argv(attempt):
 
 def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False, *, runtime_pages=None):
     engine = build["engine"]
-    group = trial_group(config, build)
+    updates = phase == "updates"
+    group = trial_group(config, build, updates=updates)
     workers = query_workers(config)
-    mode = "replay" if phase == "updates" else "static"
+    mode = "replay" if updates else "static"
     cohort = "tuning" if phase == "tuning" else "replay"
-    pools = update_workers(config, engine)
+    pools = update_workers(config, engine, updates=updates)
     foreground = pools["insert_threads"] + pools["delete_threads"]
     # Foreground allocation cannot affect static trials. Reuse their tuning,
     # but never reuse legacy 1+1 trajectories under the new matched budgets.
