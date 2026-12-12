@@ -5,15 +5,15 @@
     "sample_seed": 20261207,
     "query_seed": 20261208,
     "query_counts": {"tuning": 2000, "replay": 10000, "end": 10000},
-    "batch_rows": 1000000,
+    "batch_rows": 500000,
     "order": "sequential"
   },
   "workload": {
-    "epochs": 25,
+    "epochs": 50,
     "per_epoch": 500000,
-    "update_rate": 1000,
+    "update_rate": 500,
     "trace_seed": 20261209,
-    "barriers": [0, 1, 5, 10, 15, 20, 25, 50, 75, 100]
+    "barriers": [0, 1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 75, 100]
   },
   "resources": {
     "query_threads": 2,
@@ -22,11 +22,15 @@
     "build_timeout_s": 172800
   },
   "gt_depth": 1000,
-  "spfresh": {"irns": [32, 48, 64, 96, 128, 192], "posting_page_limit": 4},
+  "spfresh": {
+    "irns": [32, 48, 64, 96, 128, 192],
+    "posting_page_limit": 4,
+    "runtime_posting_page_limits": [5]
+  },
   "ivf": {
     "grids": {
       "500000": [80, 96, 112, 128, 160, 192, 224, 256]
     }
   },
-  "selection": {"targets": [0.90], "validation_repeats": 0}
+  "selection": {"targets": [0.90], "validation_repeats": 1}
 }

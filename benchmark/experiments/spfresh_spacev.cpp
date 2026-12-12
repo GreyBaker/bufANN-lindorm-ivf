@@ -50,8 +50,8 @@ public:
         set("AppendThreadNum", std::to_string(append_threads));
         set("ReassignThreadNum", std::to_string(reassign_threads)); set("ReassignK", "16");
         set("SearchInternalResultNum", args.need("effort"));
-        // Must equal the build's PostingPageLimit (the harness passes the build's value),
-        // so search reads whole postings and splits trigger at the built size limit.
+        // Runtime limit for this private copy. The RocksDB path still scans
+        // whole stored postings; this controls when growing postings split.
         auto posting_pages = args.number("posting-pages", 4);
         spacev::check(posting_pages >= 1 && posting_pages <= 64, "Invalid --posting-pages");
         set("SearchPostingPageLimit", std::to_string(posting_pages));

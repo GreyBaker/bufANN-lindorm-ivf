@@ -3,6 +3,7 @@
 import copy
 import csv
 import io
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -150,10 +151,12 @@ class OrchestrationTests(unittest.TestCase):
                 config = {"profile": driver.read_json(driver.PRESET), "table3_workers": table3,
                           "tools": {"spfresh_spacev": "unused"}}
                 config["profile"]["selection"]["validation_repeats"] = 1
+                config["profile"]["spfresh"]["runtime_posting_page_limits"] = [4, 5]
                 shared = {name: {"path": str(root)} for name in ("inputs", "queries", "trace")}
                 (root / "schedule.tsv").write_text('"insert" "delete"\n' * 50)
                 true_build = {"engine": "spfresh", "index": "original"}
-                false_build = {"engine": "spfresh", "index": "including-head", "exclude_head": False}
+                false_build = {"engine": "spfresh", "index": "including-head", "exclude_head": False,
+                               "posting_page_limit": 4}
                 before = copy.deepcopy(config)
                 def collect(native, mode, cohort, shared, config, metadata):
                     return [metadata]
@@ -164,9 +167,12 @@ class OrchestrationTests(unittest.TestCase):
                         driver.run_engine(root, config, shared, build, [32, 128], False)
                     for build in (true_build, false_build):
                         driver.run_engine(root, config, shared, build, [32, 128], False)
-                self.assertEqual(process.call_count, 4)  # Two phases x two variants.
+                self.assertEqual(process.call_count, 6)  # One validation and two updates per variant.
+                commands = [call.args[0] for call in process.call_args_list]
+                self.assertEqual([command[command.index("--posting-pages") + 1] for command in commands],
+                                 [4, 4, 5] * 2)
                 self.assertEqual([call.args[0] for call in copies.call_args_list],
-                                 ["original"] * 2 + ["including-head"] * 2)
+                                 ["original"] * 3 + ["including-head"] * 3)
                 groups = [driver.trial_group(config, build) for build in (true_build, false_build)]
                 self.assertNotEqual(*groups)
                 for group, exclude_head in zip(groups, (True, False)):
@@ -176,8 +182,15 @@ class OrchestrationTests(unittest.TestCase):
                             for path in (root / "tasks").glob(f"{group}-*/done.json")]
                     # A default true-group prefix also matches false-group names.
                     rows = [row for row in rows if row["exclude_head"] == exclude_head]
-                    self.assertEqual(len(rows), 2)
+                    self.assertEqual(len(rows), 3)
                     self.assertTrue(all(row["configuration_id"].startswith(group + "-") for row in rows))
+                    self.assertTrue(all(row["posting_page_limit"] == 4 for row in rows))
+                    updates = sorted((row for row in rows if row["phase"] == "updates"),
+                                     key=lambda row: row["runtime_posting_page_limit"])
+                    self.assertEqual([row["runtime_posting_page_limit"] for row in updates], [4, 5])
+                    self.assertFalse(updates[0]["configuration_id"].endswith("-runpages5"))
+                    self.assertTrue(updates[1]["configuration_id"].endswith("-runpages5"))
+                    self.assertTrue(Path(updates[1]["artifacts"]).parents[1].name.endswith("-runpages5"))
                 self.assertEqual(config, before)
 
     def test_export_labels_legacy_spfresh_rows_true_without_rewriting_markers(self):
@@ -195,6 +208,8 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(sorted(row["exclude_head"] for row in rows if row["engine"] == "spfresh"),
                              ["False", "True"])
             self.assertEqual(next(row for row in rows if row["engine"] == "ivf")["exclude_head"], "")
+            self.assertTrue(all(row["runtime_posting_page_limit"] == "4"
+                                for row in rows if row["engine"] == "spfresh"))
             self.assertEqual(driver.read_json(root / "tasks/spfresh-32-tuning-0/done.json"), legacy)
 
     def test_selection_is_fastest_measured_and_deduplicated(self):
@@ -310,8 +325,8 @@ class OrchestrationTests(unittest.TestCase):
                         mock.patch.object(driver, "select_points") as select:
                     driver.run_engine(root, config, {}, build, [48, 64, 96, 192], True)
                 select.assert_not_called()
-                self.assertEqual([(call.args[4], call.args[5]) for call in run.call_args_list],
-                                 [(32, "updates")])
+                self.assertEqual([(call.args[4], call.args[5], call.kwargs["runtime_pages"])
+                                  for call in run.call_args_list], [(32, "updates", 5)])
                 self.assertEqual(driver.read_json(report), {
                     "selected": [{"effort": 32}], "source": "fixed-initial"})
                 self.assertEqual(config, before)
@@ -331,6 +346,28 @@ class OrchestrationTests(unittest.TestCase):
                     self.assertEqual(driver.main(command), 0)
                 self.assertEqual(run.call_args.args[1].get("tune_spfresh", False), tune)
                 self.assertEqual(driver.read_json(root / "experiment.json"), config)
+
+    def test_spfresh_runtime_posting_pages_use_saved_json_or_default(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = driver.read_json(driver.PRESET)
+            del profile["spfresh"]["runtime_posting_page_limits"]
+            config = {"profile": profile}
+            build = {"engine": "spfresh"}
+
+            def run_all(root, config, cleanup):
+                driver.run_engine(root, config, {}, build, [32], cleanup)
+
+            for saved_limits, expected in ((None, [5]), ([4], [4]), ([4, 6], [4, 6])):
+                with self.subTest(saved_limits=saved_limits):
+                    if saved_limits is not None:
+                        profile["spfresh"]["runtime_posting_page_limits"] = saved_limits
+                    (root / "experiment.json").write_text(json.dumps(config), encoding="utf-8")
+                    with mock.patch.object(driver, "trial") as trial, \
+                            mock.patch.object(driver, "run_all", side_effect=run_all):
+                        self.assertEqual(driver.main(["run", "--root", str(root)]), 0)
+                    self.assertEqual([call.kwargs["runtime_pages"] for call in trial.call_args_list], expected)
+                    self.assertEqual(driver.read_json(root / "experiment.json"), config)
 
     def test_ivf_still_tunes_without_spfresh_tuning_flag(self):
         config = {"profile": driver.read_json(driver.PRESET)}

@@ -622,7 +622,7 @@ def trial_group(config, build):
     return group
 
 
-def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
+def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False, *, runtime_pages=None):
     engine = build["engine"]
     group = trial_group(config, build)
     workers = query_workers(config)
@@ -634,6 +634,11 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
     # but never reuse legacy 1+1 trajectories under the new matched budgets.
     worker_suffix = (f"-i{pools['insert_threads']}-d{pools['delete_threads']}"
                      if mode == "replay" and foreground != 2 else "")
+    build_pages = build.get("posting_page_limit", 4) if engine == "spfresh" else None
+    if runtime_pages is None:
+        runtime_pages = build_pages
+    runtime_suffix = f"-runpages{runtime_pages}" if runtime_pages != build_pages else ""
+
     def operation(attempt):
         index = build["index"]
         if engine == "spfresh":
@@ -668,8 +673,7 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
         if engine == "spfresh":
             command.extend(("--append-threads", pools["append_threads"],
                             "--reassign-threads", pools["reassign_threads"],
-                            # Runtime split/search limit always equals the build's.
-                            "--posting-pages", build.get("posting_page_limit", 4)))
+                            "--posting-pages", runtime_pages))
         run_process(command, attempt, config, ready=True)
         rows = collect_native(native, mode, cohort, shared, config, {
             "engine": engine, "nlist": build.get("nlist"), "effort": effort,
@@ -681,18 +685,19 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False):
             "worker_profile": "table3" if config.get("table3_workers") else "matched-default",
             "trajectory_epochs": profile["workload"]["epochs"] if mode == "replay" else 0,
             "update_rate_target": update_rate,
-            "posting_page_limit": build.get("posting_page_limit", 4) if engine == "spfresh" else None,
-            "phase": phase, "repeat": repeat, "configuration_id": f"{group}-{effort}{worker_suffix}",
+            "posting_page_limit": build_pages, "runtime_posting_page_limit": runtime_pages,
+            "phase": phase, "repeat": repeat,
+            "configuration_id": f"{group}-{effort}{worker_suffix}{runtime_suffix}",
             "artifacts": str(native)})
         write_json(attempt / "metrics.json", rows)
         work = [attempt / "work-index"] if engine == "spfresh" else [
             p for p in (attempt / "private.heap", attempt / "private.heap.pq.bin") if p.exists()]
         return {"rows": rows, "effort": effort, "_work": list(map(str, work))}
     epochs = config["profile"]["workload"]["epochs"]
-    # Preserve legacy IDs when horizon and allocation are unchanged. Never
-    # reuse full trajectories as shortened ones, or mismatched worker counts.
+    # Keep separate task IDs for a changed horizon, worker count or posting limit.
     suffix = f"-{epochs}epochs" if mode == "replay" and epochs != 100 else ""
-    result = task(root, f"{group}-{effort}-{phase}-{repeat}{suffix}{worker_suffix}", operation, cleanup)
+    result = task(root, f"{group}-{effort}-{phase}-{repeat}{suffix}{worker_suffix}{runtime_suffix}",
+                  operation, cleanup)
     export_results(root)
     return result
 
@@ -711,7 +716,17 @@ def select_points(points, targets):
 
 def run_engine(root, config, shared, build, grid, cleanup):
     group = trial_group(config, build)
-    if build["engine"] == "spfresh" and not config.get("tune_spfresh"):
+    spfresh = build["engine"] == "spfresh"
+    update_page_limits = [None]
+    if spfresh:
+        build_pages = build.get("posting_page_limit", 4)
+        settings = config["profile"].get("spfresh", {})
+        default_runtime_pages = 5 if build_pages == 4 else build_pages
+        update_page_limits = settings.get("runtime_posting_page_limits", [default_runtime_pages])
+        require(isinstance(update_page_limits, list) and update_page_limits
+                and all(type(pages) is int and build_pages <= pages <= 64 for pages in update_page_limits),
+                f"SPFresh runtime posting-page limits must be a nonempty list of integers from {build_pages} to 64")
+    if spfresh and not config.get("tune_spfresh"):
         # Prior tuning supplies a starting setting; validation measures its recall.
         selection = {"selected": [{"effort": 32}], "source": "fixed-initial"}
     else:
@@ -727,7 +742,9 @@ def run_engine(root, config, shared, build, grid, cleanup):
         for item in (selected if repeat % 2 else list(reversed(selected))):
             trial(root, config, shared, build, item["effort"], "validation", repeat, cleanup)
     for item in selected:
-        trial(root, config, shared, build, item["effort"], "updates", cleanup=cleanup)
+        for pages in dict.fromkeys(update_page_limits):
+            trial(root, config, shared, build, item["effort"], "updates", cleanup=cleanup,
+                  runtime_pages=pages)
 
 
 def run_all(root, config, cleanup=False):
@@ -759,6 +776,8 @@ def export_results(root):
     for row in rows:
         if row.get("engine") == "spfresh":
             row.setdefault("exclude_head", True)  # All pre-split SPFresh trials used true.
+            # Before the runtime grid, the loader used the build limit.
+            row.setdefault("runtime_posting_page_limit", row.get("posting_page_limit", 4))
     for failure in sorted((Path(root) / "tasks").glob("*/attempt-*/failure.json")):
         rows.append({"phase": failure.parent.parent.name, "failure": read_json(failure)["error"],
                      "artifacts": str(failure.parent)})
