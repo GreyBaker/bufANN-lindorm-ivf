@@ -35,7 +35,7 @@ struct Args {
     Args(int argc, char** argv) {
         check(argc % 2 == 1, "Expected --key value pairs");
         const std::set<std::string> allowed{"--mode","--index","--source","--query","--end-query",
-            "--schedule","--barriers","--base-count","--effort","--output","--query-threads",
+            "--schedule","--barriers","--milestone-queries","--base-count","--effort","--output","--query-threads",
             "--mutation-threads","--insert-threads","--delete-threads",
             "--append-threads","--reassign-threads","--budget-gb","--buffer-frames",
             "--update-rate","--progress-s","--posting-pages"};
@@ -272,6 +272,22 @@ void run(Engine& engine, const Args& args,
             check(schedule.size() <= 4096, "Too many epochs");
         }
         check(schedule_file.eof() && !schedule.empty(), "Empty/unreadable schedule");
+        std::map<size_t, Matrix> milestone_queries;
+        auto milestone_schedule = args.get("milestone-queries");
+        if (!milestone_schedule.empty()) {
+            std::ifstream file(milestone_schedule);
+            while (std::getline(file, line)) {
+                std::istringstream row(line);
+                size_t epoch;
+                std::string path, extra;
+                check(bool(row >> epoch >> std::quoted(path)) && epoch > 0 && !(row >> extra),
+                      "Invalid milestone query schedule row");
+                if (epoch > schedule.size()) continue;  // Shortened trajectory.
+                auto [entry, inserted] = milestone_queries.try_emplace(epoch, path);
+                check(inserted && entry->second.s.dim == source.dim, "Duplicate or invalid milestone query cohort");
+            }
+            check(file.eof() && !milestone_queries.empty(), "Empty/unreadable milestone query schedule");
+        }
         std::vector<bool> live(source.rows, false), inserted(source.rows, false);
         for (uint32_t id = 0; id < base; ++id) live[id] = inserted[id] = true;
         for (size_t epoch = 1; epoch <= schedule.size(); ++epoch) {
@@ -435,6 +451,9 @@ void run(Engine& engine, const Args& args,
             latency_record(events, output, stem("mixed", epoch), stats);
             events << "}\n"; events.flush(); check(bool(events), "Round record write failed");
             engine.report();
+            auto milestone = milestone_queries.find(epoch);
+            if (milestone != milestone_queries.end())
+                batch(engine, milestone->second, query_threads, epoch, "milestone", output, events);
             if (barriers.count(epoch))
                 batch(engine, queries, query_threads, epoch, "replay", output, events);
         }

@@ -49,7 +49,7 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(partial.read_bytes(), b"prefix")
             self.assertFalse((root / "base.1B.i8bin").exists())
 
-    def test_prepare_defaults_to_downloads_and_50_epochs_with_local_overrides(self):
+    def test_prepare_defaults_to_downloads_and_25_epochs_with_local_overrides(self):
         for local in (False, True):
             with self.subTest(local=local), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary) / "run"
@@ -75,9 +75,12 @@ class OrchestrationTests(unittest.TestCase):
                     self.assertEqual(driver.main(command), 0)
                     self.assertEqual(driver.main(command), 0)  # Frozen root: no redownload.
                 config = prepare.call_args.args[1]
-                self.assertEqual(config["profile"]["workload"]["epochs"], 50)
-                self.assertEqual(config["profile"]["workload"]["barriers"], [0, 1, 5, 10, 25, 50])
-                self.assertEqual(config["label"], "spacev100m-50-epochs")
+                workload = config["profile"]["workload"]
+                self.assertEqual(workload["epochs"], 25)
+                self.assertEqual(workload["barriers"], [0, 1, 5, 10, 15, 20, 25])
+                self.assertEqual(driver.milestone_query_counts(workload),
+                                 {epoch: 1800 for epoch in (5, 10, 15, 20)})
+                self.assertEqual(config["label"], "spacev100m-25-epochs")
                 if local:
                     downloads.assert_not_called()
                     self.assertEqual(config["source"], str(source.resolve()))
@@ -110,8 +113,9 @@ class OrchestrationTests(unittest.TestCase):
                 profile = driver.read_json(driver.PRESET)
                 profile["dataset"].update(base_count=10, query_counts={"replay": 1, "end": 1})
                 profile["workload"].update(epochs=1, per_epoch=1, barriers=[0, 1])
+                profile["workload"]["milestone_queries"] = {"1": 1} if recover_command else {}
                 config = {"id": "test", "label": "spacev100m-1-epochs", "profile": profile,
-                          "tools": {"spfresh_spacev": "unused"}}
+                          "queries": str(root / "source-queries.bin"), "tools": {"spfresh_spacev": "unused"}}
                 driver.write_json(root / "experiment.json", config)
                 shared = {key: {"path": str(root / key)} for key in ("inputs", "queries", "trace")}
                 (root / "inputs").mkdir()
@@ -133,6 +137,19 @@ class OrchestrationTests(unittest.TestCase):
                     driver.task(root, name, lambda _, value=value: value)
                 build = {"engine": "spfresh", "index": "initial-index", "posting_page_limit": 4}
                 driver.task(root, "spfresh-build", lambda _: build)
+                task_name = "spfresh-32-updates-0-1epochs"
+                if recover_command:
+                    (root / "source-queries.bin").write_bytes(struct.pack("<IIbbb", 3, 1, 0, 0, 1))
+                    np.save(root / "queries/source-rows.npy", np.array([0, 1], dtype="<u4"))
+
+                    def ground_truth(attempt, *args):
+                        output = attempt / "union.gt.bin"
+                        output.write_bytes(struct.pack("<II12I12f", 1, 12, *range(12), *([0] * 12)))
+                        return {"path": str(output)}
+
+                    with mock.patch.object(driver, "build_ground_truth", side_effect=ground_truth):
+                        shared["milestones"] = driver.prepare_milestones(root, config, shared, {1: 1})
+                    task_name += f"-milestones{shared['milestones']['id']}"
 
                 def native_run(argv, attempt, *args, **kwargs):
                     driver.write_json(attempt / "command.json", {"argv": list(map(str, argv))})
@@ -149,6 +166,15 @@ class OrchestrationTests(unittest.TestCase):
                         {"kind": "query", "epoch": 1, "cohort": "end", "query_count": 1,
                          "neighbors": "missing.bin" if recover_command else "hits.bin", "query_qps": 456},
                     ]
+                    if recover_command:
+                        self.assertEqual(argv[argv.index("--milestone-queries") + 1],
+                                         shared["milestones"]["schedule"])
+                        (native / "milestone-hits.bin").write_bytes(struct.pack("<II", 1, 10) + b"".join(
+                            struct.pack("<If", i, (i - 1) ** 2) for i in range(10)))
+                        records.insert(2, {"kind": "query", "epoch": 1, "cohort": "milestone", "query_count": 1,
+                                           "neighbors": "milestone-hits.bin", "query_qps": 234})
+                    else:
+                        self.assertNotIn("--milestone-queries", argv)
                     (native / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
                     driver.write_json(native / "complete.json", {"mode": "replay", "version": 1})
 
@@ -169,8 +195,8 @@ class OrchestrationTests(unittest.TestCase):
                         driver.trial(root, config, shared, build, 32, "updates", runtime_pages=4)
                     process.assert_not_called()
                     copy_index.assert_not_called()
-                result = driver.read_json(root / "tasks/spfresh-32-updates-0-1epochs/done.json")
-                before, mixed, replay, end = result["rows"]
+                result = driver.read_json(root / "tasks" / task_name / "done.json")
+                before, mixed, *milestones, replay, end = result["rows"]
                 self.assertEqual(before["recall_at_10"], 1.)
                 self.assertEqual(mixed["query_qps"], 123)
                 self.assertEqual(replay.get("recall_at_10"), .9, replay.get("scoring_error"))
@@ -178,9 +204,14 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(replay["scoring_status"], "degraded")
                 self.assertEqual(end["query_qps"], 456)
                 if recover_command:
+                    milestone, = milestones
+                    self.assertEqual(milestone["scored_cohort"], "milestone-001")
+                    self.assertEqual(milestone["milestone_recall_at_10"], .9)
+                    self.assertEqual(milestone["neighbor_distance_mismatches"], 0)
                     self.assertEqual(end["scoring_status"], "unavailable")
                     self.assertNotIn("recall_at_10", end)
                 else:
+                    self.assertEqual(milestones, [])
                     self.assertEqual(end["end_recall_at_10"], .9)
                 self.assertTrue((Path(result["recovered_from"]) / "failure.json").exists())
                 with (root / "results.csv").open(newline="") as stream:
@@ -400,7 +431,8 @@ class OrchestrationTests(unittest.TestCase):
                 root = Path(temporary)
                 config = {"profile": driver.read_json(driver.PRESET), "table3_workers": table3}
                 before = copy.deepcopy(config)
-                build = {"engine": "spfresh"}
+                spfresh = config["profile"]["spfresh"]
+                build = {"engine": "spfresh", "posting_page_limit": spfresh["posting_page_limit"]}
                 report = root / "tasks" / driver.trial_group(config, build) / "selection.json"
                 report.parent.mkdir(parents=True)
                 # A prior selection or grid must not override the fixed start.
@@ -410,8 +442,9 @@ class OrchestrationTests(unittest.TestCase):
                     driver.run_engine(root, config, {}, build, [48, 64, 96, 192], True)
                 select.assert_not_called()
                 validation = [(32, "validation", None)] * config["profile"]["selection"]["validation_repeats"]
+                updates = [(32, "updates", pages) for pages in spfresh["runtime_posting_page_limits"]]
                 self.assertEqual([(call.args[4], call.args[5], call.kwargs.get("runtime_pages"))
-                                  for call in run.call_args_list], validation + [(32, "updates", 5)])
+                                  for call in run.call_args_list], validation + updates)
                 self.assertEqual(driver.read_json(report), {
                     "selected": [{"effort": 32}], "source": "fixed-initial"})
                 self.assertEqual(config, before)
@@ -474,6 +507,7 @@ class OrchestrationTests(unittest.TestCase):
                     root = Path(temporary)
                     baseline_config = {"profile": driver.read_json(driver.PRESET),
                                        "tools": {engine + "_spacev": "unused"}}
+                    baseline_config["profile"]["workload"]["epochs"] = 50
                     config = dict(baseline_config, table3_workers=True)
                     before = copy.deepcopy(baseline_config)
                     shared = {name: {"path": str(root)} for name in ("inputs", "queries", "trace")}
@@ -519,6 +553,7 @@ class OrchestrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             config = {"profile": driver.read_json(driver.PRESET), "tools": {"ivf_spacev": "unused"}}
+            config["profile"]["workload"]["epochs"] = 50
             shared = {name: {"path": str(root)} for name in ("inputs", "queries", "trace")}
             (root / "schedule.tsv").write_text('"insert" "delete"\n' * 50)
             tuning = {"effort": 64, "rows": [{"phase": "tuning"}]}
@@ -589,7 +624,8 @@ class OrchestrationTests(unittest.TestCase):
                     self.assertNotEqual(shared["gt"]["path"], "cached-gt")
 
     def test_spfresh_build_records_posting_header(self):
-        config = {"profile": {"resources": {"build_threads": 1}}, "tools": {"ssdserving": "unused"}}
+        config = {"profile": {"resources": {"build_threads": 1}, "spfresh": {}},
+                  "tools": {"ssdserving": "unused"}}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             def build(command, attempt, config, **kwargs):
@@ -614,7 +650,7 @@ class OrchestrationTests(unittest.TestCase):
             self.assertIs(result["exclude_head"], True)
 
     def test_false_build_reuses_legacy_true_head_but_not_postings_or_build_task(self):
-        config = {"profile": {"resources": {}}, "tools": {"ssdserving": "unused"}}
+        config = {"profile": {"resources": {}, "spfresh": {}}, "tools": {"ssdserving": "unused"}}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             original = root / "original"

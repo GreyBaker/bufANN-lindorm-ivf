@@ -9,11 +9,12 @@
     "order": "sequential"
   },
   "workload": {
-    "epochs": 50,
+    "epochs": 25,
     "per_epoch": 500000,
     "update_rate": 500,
     "trace_seed": 20261209,
-    "barriers": [0, 1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 75, 100]
+    "barriers": [0, 1, 5, 10, 15, 20, 25],
+    "milestone_queries": {"5": 1800, "10": 1800, "15": 1800, "20": 1800}
   },
   "resources": {
     "query_threads": 2,
@@ -24,8 +25,8 @@
   "gt_depth": 1000,
   "spfresh": {
     "irns": [32, 48, 64, 96, 128, 192],
-    "posting_page_limit": 4,
-    "runtime_posting_page_limits": [5]
+    "posting_page_limit": 3,
+    "runtime_posting_page_limits": [4]
   },
   "ivf": {
     "grids": {

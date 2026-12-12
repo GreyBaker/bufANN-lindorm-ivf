@@ -68,6 +68,13 @@ class DataTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at least"):
                 data.materialize_queries(root / "queries.bin", root / "bad",
                                           {"tuning": 41}, 91)
+            milestones = {"milestone-005": 4, "milestone-010": 4,
+                          "milestone-015": 4, "milestone-020": 4}
+            data.materialize_queries(root / "queries.bin", root / "milestones",
+                                     milestones, 91, excluded_rows=ids)
+            new_ids = np.load(root / "milestones/source-rows.npy")
+            self.assertEqual(len(np.unique(np.concatenate((ids, new_ids)))), 38)
+            np.testing.assert_array_equal(data.matrix(root / "milestones/all.bin"), source[new_ids])
 
     def test_current_live_deletions_include_prior_inserts_and_no_candidate_reuse(self):
         with tempfile.TemporaryDirectory(prefix="spacev space ") as temporary:

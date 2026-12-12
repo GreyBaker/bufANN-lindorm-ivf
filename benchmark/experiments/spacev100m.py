@@ -22,6 +22,7 @@ import argparse
 import configparser
 import copy
 import csv
+import hashlib
 import json
 import math
 import os
@@ -261,6 +262,23 @@ def download_dataset(directory, name):
     return path
 
 
+def milestone_query_counts(workload):
+    plan = workload.get("milestone_queries", {})
+    require(isinstance(plan, dict), "milestone_queries must map epoch numbers to query counts")
+    counts = {}
+    for epoch, count in plan.items():
+        require(isinstance(epoch, str) and re.fullmatch(r"[1-9][0-9]?|100", epoch)
+                and type(count) is int and count > 0,
+                "milestone_queries requires positive epochs and query counts")
+        if int(epoch) <= workload["epochs"]:
+            counts[int(epoch)] = count
+    return dict(sorted(counts.items()))
+
+
+def milestone_cohort(epoch):
+    return f"milestone-{epoch:03d}"
+
+
 def prepare_config(args):
     root = args.root.resolve()
     path = root / "experiment.json"
@@ -299,6 +317,9 @@ def prepare_config(args):
     profile["workload"]["epochs"] = epochs
     profile["workload"]["barriers"] = sorted(
         {b for b in profile["workload"]["barriers"] if b <= epochs} | {epochs})
+    require(qn >= sum(profile["dataset"]["query_counts"].values())
+            + sum(milestone_query_counts(profile["workload"]).values()),
+            "not enough source query rows for all disjoint cohorts")
     profile["gt_depth"] = profile["gt_depth"] if args.gt_depth is None else args.gt_depth
     require(profile["gt_depth"] >= 10, "--gt-depth must be >=10")
     config = {"id": uuid.uuid4().hex[:12], "source": str(source), "queries": str(queries),
@@ -315,6 +336,45 @@ def prepare_config(args):
     return config
 
 
+def build_ground_truth(attempt, shared, config):
+    output = attempt / "union.gt.bin"
+    # Use the full allowed CPU allocation for the single GT process.
+    threads = available_cpus()
+    run_process([config["tools"]["gt"], "--data_type", "int8",
+                 "--base_file", Path(shared["inputs"]["path"]) / "combined.bin",
+                 "--query_file", Path(shared["queries"]["path"]) / "all.bin",
+                 "--K", config["profile"]["gt_depth"], "--gt_file", output,
+                 "--num_threads", threads], attempt, config,
+                blas_threads=threads, worker_threads=threads)
+    return {"path": str(output)}
+
+
+def prepare_milestones(root, config, shared, counts):
+    identifier = hashlib.sha256(json.dumps(counts).encode("ascii")).hexdigest()[:12]
+
+    def queries(attempt):
+        output = attempt / "queries"
+        used_rows = np.load(Path(shared["queries"]["path"]) / "source-rows.npy", allow_pickle=False)
+        identity = materialize_queries(config["queries"], output,
+                                       {milestone_cohort(e): n for e, n in counts.items()},
+                                       config["profile"]["dataset"]["query_seed"], excluded_rows=used_rows)
+        schedule = output / "schedule.tsv"
+        with schedule.open("x", encoding="utf-8") as stream:
+            for epoch in counts:
+                path = (output / f"{milestone_cohort(epoch)}.bin").resolve()
+                stream.write(f"{epoch}\t{json.dumps(str(path), ensure_ascii=False)}\n")
+        return {"id": identifier, "path": str(output), "schedule": str(schedule),
+                "identity": identity, "counts": {str(epoch): count for epoch, count in counts.items()}}
+
+    cohorts = task(root, f"milestone-queries-{identifier}", queries)
+    inputs = {**shared, "queries": cohorts}
+    inputs["gt"] = task(root, f"milestone-gt-{identifier}",
+                        lambda attempt: build_ground_truth(attempt, inputs, config))
+    thresholds = task(root, f"milestone-thresholds-{identifier}",
+                      lambda attempt: make_thresholds(attempt, inputs, config["profile"], milestones=counts))
+    return {**cohorts, "thresholds": thresholds}
+
+
 def prepare(root, config):
     profile = config["profile"]
     dataset, workload = profile["dataset"], profile["workload"]
@@ -323,8 +383,10 @@ def prepare(root, config):
     order = dataset.get("order", "uniform")
     prior = Path(config["inputs_from"]) if config.get("inputs_from") else None
     old = read_json(prior / "experiment.json") if prior else None
+    trace_settings = {key: workload[key] for key in ("per_epoch", "epochs", "trace_seed")}
     for name in ("inputs", "queries", "trace"):
-        if prior and (name != "trace" or old["profile"]["workload"] == workload):
+        if prior and (name != "trace" or all(old["profile"]["workload"].get(key) == value
+                                             for key, value in trace_settings.items())):
             shared[name] = task(root, name, lambda _, name=name:
                                 read_json(prior / "tasks" / name / "done.json"))
             continue
@@ -344,44 +406,37 @@ def prepare(root, config):
             return {"path": str(output), "identity": identity}
         shared[name] = task(root, name, operation)
 
-    def ground_truth(attempt):
-        output = attempt / "union.gt.bin"
-        # GT is one memory-heavy native process, parallelized over every CPU
-        # allowed to the launcher. Do not cap it at the ANN build worker count
-        # or launch duplicate 20+ GB distance-matrix workspaces in processes.
-        threads = available_cpus()
-        run_process([config["tools"]["gt"], "--data_type", "int8",
-                     "--base_file", Path(shared["inputs"]["path"]) / "combined.bin",
-                     "--query_file", Path(shared["queries"]["path"]) / "all.bin",
-                     "--K", profile["gt_depth"], "--gt_file", output,
-                     "--num_threads", threads], attempt, config,
-                    blas_threads=threads, worker_threads=threads)
-        return {"path": str(output)}
     if (prior and old["profile"]["gt_depth"] == profile["gt_depth"]
             and (prior / "tasks/gt/done.json").exists()):
         shared["gt"] = task(root, "gt", lambda _: read_json(prior / "tasks/gt/done.json"))
     else:
-        shared["gt"] = task(root, "gt", ground_truth)
+        shared["gt"] = task(root, "gt", lambda attempt: build_ground_truth(attempt, shared, config))
 
     shared["thresholds"] = task(root, "thresholds",
                                 lambda attempt: make_thresholds(attempt, shared, profile))
+    counts = milestone_query_counts(workload)
+    if counts:
+        shared["milestones"] = prepare_milestones(root, config, shared, counts)
     return shared
 
 
-def make_thresholds(attempt, shared, profile, known=None):
+def make_thresholds(attempt, shared, profile, known=None, *, milestones=None):
     """Reuse existing boundaries; a shortened run needs its own end boundary."""
     dataset, workload = profile["dataset"], profile["workload"]
     vectors = matrix(Path(shared["inputs"]["path"]) / "combined.bin")
     queries = matrix(Path(shared["queries"]["path"]) / "all.bin")
     ids, _ = gt_planes(shared["gt"]["path"], len(queries))
     paths = dict(known or {})
-    for epoch, active in live_masks(shared["trace"]["path"], dataset["base_count"],
-                                    len(vectors), workload["epochs"]):
-        cohorts = ["tuning"] if epoch == 0 else []
-        if epoch in workload["barriers"]:
-            cohorts.append("replay")
-        if epoch == workload["epochs"]:
-            cohorts.append("end")
+    last = max(milestones) if milestones is not None else workload["epochs"]
+    for epoch, active in live_masks(shared["trace"]["path"], dataset["base_count"], len(vectors), last):
+        if milestones is not None:
+            cohorts = [milestone_cohort(epoch)] if epoch in milestones else []
+        else:
+            cohorts = ["tuning"] if epoch == 0 else []
+            if epoch in workload["barriers"]:
+                cohorts.append("replay")
+            if epoch == workload["epochs"]:
+                cohorts.append("end")
         for cohort in cohorts:
             key = f"{cohort}:{epoch}"
             if key in paths:
@@ -574,6 +629,8 @@ def collect_native(native, mode, static_cohort, shared, config, metadata):
     require_native_completion(native, mode)
     profile = config["profile"]
     dataset, workload = profile["dataset"], profile["workload"]
+    milestones = shared.get("milestones", {})
+    milestone_counts = milestones.get("counts", {})
     expected = []
     if mode == "static":
         expected.append(("query", "static", 0))
@@ -582,6 +639,8 @@ def collect_native(native, mode, static_cohort, shared, config, metadata):
             expected.append(("query", "replay", 0))
         for epoch in range(1, workload["epochs"] + 1):
             expected.append(("mixed", None, epoch))
+            if str(epoch) in milestone_counts:
+                expected.append(("query", "milestone", epoch))
             if mode == "replay" and epoch in workload["barriers"]:
                 expected.append(("query", "replay", epoch))
         expected.append(("query", "end", workload["epochs"]))
@@ -616,10 +675,19 @@ def collect_native(native, mode, static_cohort, shared, config, metadata):
                     or record.get("live_count") != dataset["base_count"]):
                 record["measurement_error"] = "native mutation counts mismatch"
         else:
-            cohort = static_cohort if native_cohort == "static" else native_cohort
+            if native_cohort == "milestone":
+                cohort = milestone_cohort(epoch)
+            else:
+                cohort = static_cohort if native_cohort == "static" else native_cohort
             record.update(scored_cohort=cohort, scoring_status="unavailable")
             try:
-                require(record.get("query_count") == dataset["query_counts"][cohort],
+                if native_cohort == "milestone":
+                    count = milestone_counts[str(epoch)]
+                    query_dir, thresholds = milestones["path"], milestones["thresholds"]
+                else:
+                    count = dataset["query_counts"][cohort]
+                    query_dir, thresholds = shared["queries"]["path"], shared["thresholds"]
+                require(record.get("query_count") == count,
                         record.get("measurement_error", "query count mismatch"))
                 if vectors is None:
                     trace = shared["trace"]["path"]
@@ -629,16 +697,16 @@ def collect_native(native, mode, static_cohort, shared, config, metadata):
                     state = next(masks, None)
                     require(state is not None, f"live trace has no state at epoch {epoch}")
                     mask_epoch, active = state
-                query = matrix(Path(shared["queries"]["path"]) / f"{cohort}.bin")
+                query = matrix(Path(query_dir) / f"{cohort}.bin")
                 name = record["neighbors"]
                 require(Path(name).name == name, "invalid neighbor artifact path")
                 ids, distances = neighbors(native / name, len(query))
-                threshold = np.load(shared["thresholds"][f"{cohort}:{epoch}"], allow_pickle=False)
+                threshold = np.load(thresholds[f"{cohort}:{epoch}"], allow_pickle=False)
                 diagnostics = {}
                 recall = score(vectors, query, ids, distances, threshold, active, diagnostics=diagnostics)
                 record.update(diagnostics, recall_at_10=recall,
                               scoring_status="degraded" if any(diagnostics.values()) else "ok")
-                if native_cohort in ("replay", "end"):
+                if native_cohort in ("replay", "end", "milestone"):
                     record[native_cohort + "_recall_at_10"] = recall
             except Exception as error:
                 # Keep measurements and other checkpoints even if this recall
@@ -751,11 +819,15 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False, *
     runtime_suffix = f"-runpages{runtime_pages}" if runtime_pages != build_pages else ""
     profile = config["profile"]
     epochs = profile["workload"]["epochs"]
-    # Keep separate task IDs for a changed horizon, worker count or posting limit.
+    milestones = shared.get("milestones", {})
+    use_milestones = mode == "replay" and any(int(epoch) <= epochs for epoch in milestones.get("counts", {}))
+    milestone_suffix = f"-milestones{milestones['id']}" if use_milestones else ""
+    # The added queries can warm later epochs, so this is a separate trajectory.
     suffix = f"-{epochs}epochs" if mode == "replay" and epochs != 100 else ""
-    name = f"{group}-{effort}-{phase}-{repeat}{suffix}{worker_suffix}{runtime_suffix}"
+    settings_suffix = worker_suffix + runtime_suffix + milestone_suffix
+    name = f"{group}-{effort}-{phase}-{repeat}{suffix}{settings_suffix}"
     directory = Path(root) / "tasks" / name
-    metadata = trial_metadata(config, build, effort, phase, repeat, f"{group}-{effort}{worker_suffix}{runtime_suffix}",
+    metadata = trial_metadata(config, build, effort, phase, repeat, f"{group}-{effort}{settings_suffix}",
                               workers, pools, runtime_pages)
     update_rate = metadata["update_rate_target"]
     trace_schedule = Path(shared["trace"]["path"]) / "schedule.tsv"
@@ -778,6 +850,8 @@ def trial(root, config, shared, build, effort, phase, repeat=0, cleanup=False, *
                    # older roots) and a progress line every progress_s seconds.
                    "--update-rate", update_rate,
                    "--progress-s", profile["resources"].get("progress_s", 60)]
+        if use_milestones:
+            command.extend(("--milestone-queries", milestones["schedule"]))
         if engine == "spfresh":
             command.extend(("--append-threads", pools["append_threads"],
                             "--reassign-threads", pools["reassign_threads"],
@@ -918,6 +992,15 @@ def recover_attempt(root, config, attempt):
         shortened = tasks / f"thresholds-{schedule_epochs}epochs" / "done.json"
         if shortened.is_file():
             shared["thresholds"].update(read_json(shortened))
+        if "--milestone-queries" in args:
+            plan = re.search(r"-milestones([0-9a-f]{12})$", suffix)
+            require(plan is not None, "missing milestone plan identity in task name")
+            identifier = plan[1]
+            cohorts = read_json(tasks / f"milestone-queries-{identifier}" / "done.json")
+            require(Path(args["--milestone-queries"]).resolve() == Path(cohorts["schedule"]).resolve(),
+                    "saved milestone query schedule differs")
+            thresholds = read_json(tasks / f"milestone-thresholds-{identifier}" / "done.json")
+            shared["milestones"] = {**cohorts, "thresholds": thresholds}
     workload["update_rate"] = float(args.get("--update-rate", 0))
 
     spfresh = group.startswith("spfresh")

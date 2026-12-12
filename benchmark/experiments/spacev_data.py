@@ -181,14 +181,19 @@ def _materialize_prefix(source, output, base_count, candidate_count, batch_rows)
     return record
 
 
-def materialize_queries(source_path, output, counts, seed):
+def materialize_queries(source_path, output, counts, seed, *, excluded_rows=None):
     output = Path(output)
     output.mkdir()
     source = matrix(source_path)
     total = sum(counts.values())
-    require(len(source) >= total, f"need at least {total} independent query rows")
     rng = np.random.default_rng(seed)
-    ids = rng.choice(len(source), total, replace=False)
+    if excluded_rows is None:
+        require(len(source) >= total, f"need at least {total} independent query rows")
+        ids = rng.choice(len(source), total, replace=False)
+    else:
+        eligible = np.setdiff1d(np.arange(len(source)), excluded_rows)
+        require(len(eligible) >= total, f"need at least {total} unused query rows for milestones")
+        ids = rng.choice(eligible, total, replace=False)
     np.save(output / "source-rows.npy", ids.astype("<u4"), allow_pickle=False)
     all_queries = new_matrix(output / "all.bin", total, source.shape[1])
     offset = 0
